@@ -220,4 +220,8 @@ int vgpu_rs_mdev_init(struct vgpu_rs_dev *d);
 void vgpu_rs_mdev_exit(struct vgpu_rs_dev *d);
 void vgpu_rs_mdev_release_golden(struct vgpu_rs_dev *d, bool hw_stopped_clean);
 
+/* Module `profiles` parameter (implemented in vgpu_rs_kmod.c).  Returns the
+ * raw string supplied at module load, or "" when not given. */
+const char *vgpu_rs_profiles_param(void);
+
 #endif /* VGPU_RS_KMOD_H */

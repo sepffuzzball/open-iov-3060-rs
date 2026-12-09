@@ -4,6 +4,7 @@
  */
 
 #include "vgpu_rs_mdev_internal.h"
+#include "vgpu_rs_mdev_profiles.h"
 
 static bool mdev_wait_or_run_pf_stop(struct vgpu_rs_dev *d);
 
@@ -17,8 +18,13 @@ static struct vgpu_rs_dev *g_mdev_parent_dev;
  * ------------------------------------------------------------------------- */
 
 #define VGPU_MDEV_MAX_VMS VGPU_FBHEAP_MAX_SLICES
+#define VGPU_MDEV_BUILTIN_TYPES 4u
 
-static struct vgpu_mdev_type_desc g_mdev_types[4] = {
+/* Built-in default type table (1g/2g/4g/8g).  This is the source of truth only
+ * when no `profiles` module parameter is supplied: a copy is made at init and
+ * the per-chip max_instances / pretty_name overrides are applied to that copy,
+ * so the static table itself is never mutated at runtime. */
+static struct vgpu_mdev_type_desc g_mdev_builtin_types[VGPU_MDEV_BUILTIN_TYPES] = {
 	{
 		.mtype = {
 			.sysfs_name = "1g",
@@ -53,12 +59,81 @@ static struct vgpu_mdev_type_desc g_mdev_types[4] = {
 	},
 };
 
-static struct mdev_type *g_mdev_type_ptrs[4] = {
-	&g_mdev_types[0].mtype,
-	&g_mdev_types[1].mtype,
-	&g_mdev_types[2].mtype,
-	&g_mdev_types[3].mtype,
-};
+/* Dynamically-built mdev type table and pointer array.  Both are kcalloc'd at
+ * init and freed at exit; g_mdev_type_ptrs[i] always aliases
+ * &g_mdev_types[i].mtype so find_type_desc()'s container_of() keeps working. */
+static struct vgpu_mdev_type_desc *g_mdev_types;
+static struct mdev_type **g_mdev_type_ptrs;
+static u32 g_mdev_type_count;
+
+/* -------------------------------------------------------------------------
+ * mdev type construction helpers
+ * ------------------------------------------------------------------------- */
+
+/* Human chip model used in per-type pretty_name (must stay in sync with the
+ * chip string emitted by vgpu_mdev_show_description()). */
+static const char *vgpu_mdev_chip_model(u32 profile_id)
+{
+	switch (profile_id) {
+	case VGPU_PROFILE_GB202_RTX5090:
+		return "RTX 5090";
+	case VGPU_PROFILE_GA106_RTX3060:
+		return "RTX 3060";
+	default:
+		return "RTX 3090";
+	}
+}
+
+/* Form the mdev sysfs_name suffix ("7g" or "7168m") and the pretty_name for a
+ * single custom slice size.  On success returns 0 and fills *sysfs_name /
+ * *pretty_name with freshly kstrdup'd strings that the caller must kfree. */
+static int vgpu_mdev_make_custom_names(u64 vram_bytes, u32 profile_id,
+				       const char **sysfs_name,
+				       const char **pretty_name)
+{
+	const char *desc;
+	unsigned long long n;
+
+	if (vram_bytes == 0)
+		return -EINVAL;
+
+	if ((vram_bytes % (1ULL << 30)) == 0ULL) {
+		n = vram_bytes >> 30;
+		desc = kasprintf(GFP_KERNEL, "%llug", n);
+	} else {
+		n = vram_bytes >> 20;
+		desc = kasprintf(GFP_KERNEL, "%llum", n);
+	}
+	if (!desc)
+		return -ENOMEM;
+
+	*sysfs_name = desc;
+	*pretty_name = kasprintf(GFP_KERNEL, "%s vGPU %s Slice (Verus-verified)",
+				 vgpu_mdev_chip_model(profile_id), desc);
+	if (!*pretty_name) {
+		kfree(desc);
+		return -ENOMEM;
+	}
+	return 0;
+}
+
+/* Free the dynamically-built type table and pointer array (idempotent). */
+static void vgpu_mdev_free_types(void)
+{
+	u32 i;
+
+	if (g_mdev_types) {
+		for (i = 0; i < g_mdev_type_count; i++) {
+			kfree(g_mdev_types[i].mtype.sysfs_name);
+			kfree(g_mdev_types[i].mtype.pretty_name);
+		}
+		kfree(g_mdev_types);
+		g_mdev_types = NULL;
+	}
+	kfree(g_mdev_type_ptrs);
+	g_mdev_type_ptrs = NULL;
+	g_mdev_type_count = 0;
+}
 
 /* -------------------------------------------------------------------------
  * IRQ injection helpers
@@ -3030,8 +3105,119 @@ static int mdev_test_reclaim_suppressed_quarantine(void *ctx)
 }
 #endif
 
+/* Build the built-in default type table (1g/2g/4g/8g) with the per-chip
+ * pretty_name / max_instances overrides applied to a kcalloc'd copy. */
+static int vgpu_mdev_build_builtin(struct vgpu_rs_dev *d)
+{
+	const char *pretty[VGPU_MDEV_BUILTIN_TYPES];
+	u32 max_inst[VGPU_MDEV_BUILTIN_TYPES];
+	u32 i;
+
+	if (d->chip.profile_id == VGPU_PROFILE_GB202_RTX5090) {
+		pretty[0] = "RTX 5090 1GiB VRAM Slice (Verus-verified)";
+		max_inst[0] = VGPU_FBHEAP_MAX_SLICES;
+		pretty[1] = "RTX 5090 2GiB VRAM Slice (Verus-verified)";
+		max_inst[1] = 14;
+		pretty[2] = "RTX 5090 4GiB VRAM Slice (Verus-verified)";
+		max_inst[2] = 7;
+		pretty[3] = "RTX 5090 8GiB VRAM Slice (Verus-verified)";
+		max_inst[3] = 3;
+	} else if (d->chip.profile_id == VGPU_PROFILE_GA106_RTX3060) {
+		pretty[0] = "RTX 3060 1GiB VRAM Slice (Verus-verified)";
+		max_inst[0] = VGPU_FBHEAP_MAX_SLICES;
+		pretty[1] = "RTX 3060 2GiB VRAM Slice (Verus-verified)";
+		max_inst[1] = 6;
+		pretty[2] = "RTX 3060 4GiB VRAM Slice (Verus-verified)";
+		max_inst[2] = 3;
+		pretty[3] = "RTX 3060 8GiB VRAM Slice (Verus-verified)";
+		max_inst[3] = 1;
+	} else {
+		pretty[0] = "RTX 3090 1GiB VRAM Slice (Verus-verified)";
+		max_inst[0] = VGPU_FBHEAP_MAX_SLICES;
+		pretty[1] = "RTX 3090 2GiB VRAM Slice (Verus-verified)";
+		max_inst[1] = 10;
+		pretty[2] = "RTX 3090 4GiB VRAM Slice (Verus-verified)";
+		max_inst[2] = 5;
+		pretty[3] = "RTX 3090 8GiB VRAM Slice (Verus-verified)";
+		max_inst[3] = 2;
+	}
+
+	g_mdev_types = kcalloc(VGPU_MDEV_BUILTIN_TYPES, sizeof(*g_mdev_types), GFP_KERNEL);
+	if (!g_mdev_types)
+		return -ENOMEM;
+	g_mdev_type_ptrs = kcalloc(VGPU_MDEV_BUILTIN_TYPES, sizeof(*g_mdev_type_ptrs), GFP_KERNEL);
+	if (!g_mdev_type_ptrs) {
+		kfree(g_mdev_types);
+		g_mdev_types = NULL;
+		return -ENOMEM;
+	}
+	g_mdev_type_count = VGPU_MDEV_BUILTIN_TYPES;
+	for (i = 0; i < VGPU_MDEV_BUILTIN_TYPES; i++) {
+		g_mdev_types[i].vram_bytes = g_mdev_builtin_types[i].vram_bytes;
+		g_mdev_types[i].max_instances = max_inst[i];
+		g_mdev_types[i].mtype.sysfs_name =
+			kstrdup(g_mdev_builtin_types[i].mtype.sysfs_name, GFP_KERNEL);
+		g_mdev_types[i].mtype.pretty_name = kstrdup(pretty[i], GFP_KERNEL);
+		if (!g_mdev_types[i].mtype.sysfs_name ||
+		    !g_mdev_types[i].mtype.pretty_name) {
+			vgpu_mdev_free_types();
+			return -ENOMEM;
+		}
+		g_mdev_type_ptrs[i] = &g_mdev_types[i].mtype;
+	}
+	return 0;
+}
+
+/* Build the type table from operator-supplied `profiles` sizes.  Each size has
+ * already passed the pure parser's grammar checks; here we additionally enforce
+ * that a slice never exceeds the usable heap and derive max_instances from the
+ * usable heap and the global VM cap (the same rule get_available() relies on). */
+static int vgpu_mdev_build_custom(struct vgpu_rs_dev *d,
+				  const u64 *sizes, u32 count)
+{
+	u32 i;
+
+	g_mdev_types = kcalloc(count, sizeof(*g_mdev_types), GFP_KERNEL);
+	if (!g_mdev_types)
+		return -ENOMEM;
+	g_mdev_type_ptrs = kcalloc(count, sizeof(*g_mdev_type_ptrs), GFP_KERNEL);
+	if (!g_mdev_type_ptrs) {
+		kfree(g_mdev_types);
+		g_mdev_types = NULL;
+		return -ENOMEM;
+	}
+	g_mdev_type_count = count;
+	for (i = 0; i < count; i++) {
+		u64 heap_slices;
+		int nrc;
+
+		if (sizes[i] > d->usable_size) {
+			pr_err("vgpu_rs: profiles[%u]: slice %llu MiB exceeds usable heap %llu MiB\n",
+			       i, sizes[i] >> 20, d->usable_size >> 20);
+			vgpu_mdev_free_types();
+			return -EINVAL;
+		}
+		heap_slices = d->usable_size / sizes[i];
+		if (heap_slices > VGPU_MDEV_MAX_VMS)
+			heap_slices = VGPU_MDEV_MAX_VMS;
+
+		g_mdev_types[i].vram_bytes = sizes[i];
+		g_mdev_types[i].max_instances = (u32)heap_slices;
+		nrc = vgpu_mdev_make_custom_names(sizes[i], d->chip.profile_id,
+						  &g_mdev_types[i].mtype.sysfs_name,
+						  &g_mdev_types[i].mtype.pretty_name);
+		if (nrc) {
+			vgpu_mdev_free_types();
+			return nrc;
+		}
+		g_mdev_type_ptrs[i] = &g_mdev_types[i].mtype;
+	}
+	return 0;
+}
+
 int vgpu_rs_mdev_init(struct vgpu_rs_dev *d)
 {
+	const char *prof;
 	int rc;
 
 	/* Fail closed unless a single PF with a validated profile is active. */
@@ -3044,34 +3230,36 @@ int vgpu_rs_mdev_init(struct vgpu_rs_dev *d)
 		return -EBUSY;
 
 	g_mdev_parent_dev = d;
-	if (d->chip.profile_id == VGPU_PROFILE_GB202_RTX5090) {
-		g_mdev_types[0].mtype.pretty_name = "RTX 5090 1GiB VRAM Slice (Verus-verified)";
-		g_mdev_types[0].max_instances = VGPU_FBHEAP_MAX_SLICES;
-		g_mdev_types[1].mtype.pretty_name = "RTX 5090 2GiB VRAM Slice (Verus-verified)";
-		g_mdev_types[1].max_instances = 14;
-		g_mdev_types[2].mtype.pretty_name = "RTX 5090 4GiB VRAM Slice (Verus-verified)";
-		g_mdev_types[2].max_instances = 7;
-		g_mdev_types[3].mtype.pretty_name = "RTX 5090 8GiB VRAM Slice (Verus-verified)";
-		g_mdev_types[3].max_instances = 3;
-	} else if (d->chip.profile_id == VGPU_PROFILE_GA106_RTX3060) {
-		g_mdev_types[0].mtype.pretty_name = "RTX 3060 1GiB VRAM Slice (Verus-verified)";
-		g_mdev_types[0].max_instances = VGPU_FBHEAP_MAX_SLICES;
-		g_mdev_types[1].mtype.pretty_name = "RTX 3060 2GiB VRAM Slice (Verus-verified)";
-		g_mdev_types[1].max_instances = 6;
-		g_mdev_types[2].mtype.pretty_name = "RTX 3060 4GiB VRAM Slice (Verus-verified)";
-		g_mdev_types[2].max_instances = 3;
-		g_mdev_types[3].mtype.pretty_name = "RTX 3060 8GiB VRAM Slice (Verus-verified)";
-		g_mdev_types[3].max_instances = 1;
+
+	prof = vgpu_rs_profiles_param();
+	if (prof && *prof) {
+		u64 sizes[VGPU_MDEV_MAX_TYPES];
+		unsigned int count = 0;
+
+		rc = vgpu_rs_mdev_parse_profiles(prof, sizes, &count);
+		if (rc) {
+			pr_err("vgpu_rs: invalid profiles=\"%s\" (rc=%d): expected 1..%u comma-separated sizes like \"7g,3g,2g,1g\" or \"7168m,2048m\" (each >= 1 GiB, 2 MiB aligned, no duplicates, no overflow)\n",
+			       prof, rc, VGPU_MDEV_MAX_TYPES);
+			g_mdev_parent_dev = NULL;
+			return -EINVAL;
+		}
+		if (count == 0) {
+			/* Blank profiles -> built-in default set. */
+			rc = vgpu_mdev_build_builtin(d);
+		} else {
+			rc = vgpu_mdev_build_custom(d, sizes, count);
+		}
 	} else {
-		g_mdev_types[0].mtype.pretty_name = "RTX 3090 1GiB VRAM Slice (Verus-verified)";
-		g_mdev_types[0].max_instances = VGPU_FBHEAP_MAX_SLICES;
-		g_mdev_types[1].mtype.pretty_name = "RTX 3090 2GiB VRAM Slice (Verus-verified)";
-		g_mdev_types[1].max_instances = 10;
-		g_mdev_types[2].mtype.pretty_name = "RTX 3090 4GiB VRAM Slice (Verus-verified)";
-		g_mdev_types[2].max_instances = 5;
-		g_mdev_types[3].mtype.pretty_name = "RTX 3090 8GiB VRAM Slice (Verus-verified)";
-		g_mdev_types[3].max_instances = 2;
+		/* No profiles module param -> built-in default set. */
+		rc = vgpu_mdev_build_builtin(d);
 	}
+	if (rc) {
+		if (rc == -ENOMEM)
+			pr_err("vgpu_rs: failed to allocate mdev type table (rc=%d)\n", rc);
+		g_mdev_parent_dev = NULL;
+		return rc;
+	}
+
 	mutex_lock(&g_singleton_lock);
 	memset(&g_sgl_0afe, 0, sizeof(g_sgl_0afe));
 	memset(&g_sgl_0a9f, 0, sizeof(g_sgl_0a9f));
@@ -3092,26 +3280,44 @@ int vgpu_rs_mdev_init(struct vgpu_rs_dev *d)
 	if (rc) {
 		pr_err("vgpu_rs: mdev_register_driver FAILED rc=%d\n", rc);
 		vgpu_hw_bar1_fini(d);
+		vgpu_mdev_free_types();
+		g_mdev_parent_dev = NULL;
 		return rc;
 	}
 	d->mdev_driver_registered = true;
 
 	rc = mdev_register_parent(&d->mdev_parent, &d->pdev->dev,
 				  &vgpu_rs_mdev_driver,
-				  g_mdev_type_ptrs, ARRAY_SIZE(g_mdev_type_ptrs));
+				  g_mdev_type_ptrs, g_mdev_type_count);
 	if (rc) {
 		pr_err("vgpu_rs: mdev_register_parent FAILED rc=%d\n", rc);
 		mdev_unregister_driver(&vgpu_rs_mdev_driver);
 		d->mdev_driver_registered = false;
 		vgpu_hw_bar1_fini(d);
+		vgpu_mdev_free_types();
+		g_mdev_parent_dev = NULL;
 		return rc;
 	}
 	d->mdev_parent_registered = true;
 #ifdef VGPU_FAULT_TEST
 	vgpu_fault_test_set_reclaim_cb(mdev_test_reclaim_suppressed_quarantine, d);
 #endif
-	pr_info("vgpu_rs: M6 VFIO-mdev parent registered on %s (types: 1g x20, 2g x10, 4g x5, 8g x2; max %u VMs)\n",
-		pci_name(d->pdev), VGPU_MDEV_MAX_VMS);
+	{
+		char tbuf[192] = "";
+		size_t off = 0;
+		u32 i;
+
+		for (i = 0; i < g_mdev_type_count; i++) {
+			int len = snprintf(tbuf + off, sizeof(tbuf) - off,
+					   (i ? ", pci-%s x%u" : "pci-%s x%u"),
+					   g_mdev_types[i].mtype.sysfs_name,
+					   g_mdev_types[i].max_instances);
+			if (len > 0 && (size_t)len < sizeof(tbuf) - off)
+				off += (size_t)len;
+		}
+		pr_info("vgpu_rs: M6 VFIO-mdev parent registered on %s (types: %s; max %u VMs)\n",
+			pci_name(d->pdev), tbuf, VGPU_MDEV_MAX_VMS);
+	}
 	return 0;
 }
 
@@ -3132,5 +3338,6 @@ void vgpu_rs_mdev_exit(struct vgpu_rs_dev *d)
 		d->mdev_driver_registered = false;
 	}
 	vgpu_hw_bar1_fini(d);
+	vgpu_mdev_free_types();
 	g_mdev_parent_dev = NULL;
 }

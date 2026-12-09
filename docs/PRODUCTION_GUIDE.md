@@ -159,6 +159,43 @@ sudo ./scripts/vgpu-rs-ctl.sh unload "${BDF}"
 sudo ./scripts/vgpu-rs-ctl.sh unload "${BDF}" --force
 ```
 
+### 5.5 Custom mdev Slice Sizes (`profiles=`)
+
+By default `vgpu_rs.ko` exposes the fixed `pci-1g`, `pci-2g`, `pci-4g`, `pci-8g`
+slice types, whose per-chip `max_instances` and pretty-name overrides are tuned
+per GPU.  Pass the `profiles=` module parameter to replace that set with
+operator-chosen sizes:
+
+```bash
+sudo ./scripts/vgpu-rs-ctl.sh load "${BDF}" --profiles 7g,3g,2g,1g
+```
+
+Each entry is `<N>g` (GiB) or `<N>m` (MiB), e.g. `7g` or `7168m`, and registers
+a slice type named `pci-7g` / `pci-7168m`.  The following constraints are
+enforced at module load; on any violation the module refuses to start with a
+clear `pr_err` and `-EINVAL`:
+
+- 1..8 entries (no `profiles=`, or a blank value, selects the built-in set);
+- each size >= 1 GiB and a multiple of 2 MiB;
+- each size <= the usable heap (the Verus-verified FbHeap pool);
+- no duplicate sizes, and no overflow while parsing.
+
+Each custom type follows the same admission path as the built-in types: it is
+backed by `vgpu_fbheap_alloc_slice()` (2 MiB-aligned), and its
+`available_instances` reflects the remaining contiguous heap plus the global VM
+cap, exactly like the fixed profiles.  `create` accepts any registered type by
+name, with or without the `pci-` prefix:
+
+```bash
+sudo ./scripts/vgpu-rs-ctl.sh create "${BDF}" 7g
+sudo ./scripts/vgpu-rs-ctl.sh create "${BDF}" pci-7g   # same type
+sudo ./scripts/vgpu-rs-ctl.sh create "${BDF}" 7168m    # same 7 GiB slice
+```
+
+The `status` command always lists whatever types are actually registered, and
+`load --profiles` waits for at least one mdev type to appear (rather than
+requiring the fixed four) before reporting success.
+
 ---
 
 ## 6. QEMU & Proxmox VE Attachment

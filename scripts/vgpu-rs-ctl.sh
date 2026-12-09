@@ -64,23 +64,28 @@ Commands:
       users, reset method / upstream bridge, and GSP firmware files.
       Exits 0 only when every check passes.
 
-  load <bdf> [--unbind]
+  load <bdf> [--unbind] [--profiles <list>]
       Run preflight first and abort on any failure. Then verify GPU driver
       binding (vfio-pci or unbound; pass --unbind to release vfio-pci),
       perform PCI function reset, load vgpu_rs.ko with hazard_ack=1
-      boot_gsp=1, and verify mdev_supported_types appear.
+      boot_gsp=1, and verify mdev_supported_types appear. --profiles <list>
+      passes profiles=<list> (e.g. 7g,3g,2g,1g) to the module and waits for at
+      least one mdev type (not the fixed four) to appear.
 
-  create <bdf> <1g|2g|4g|8g> [uuid]
-      Create a pci-1g, pci-2g, pci-4g, or pci-8g mdev instance. Generates a UUID
-      via uuidgen if omitted. Prints the created sysfsdev path and Verus FbHeap slice.
+  create <bdf> <size> [uuid]
+      Create a pci-<size> mdev instance. <size> is any registered mdev type,
+      e.g. 7g, pci-7g, or 7168m (default module types: 1g/2g/4g/8g). Generates
+      a UUID via uuidgen if omitted. Prints the created sysfsdev path and Verus
+      FbHeap slice.
 
   remove <uuid>
       Remove an active mdev instance cleanly, triggering real physical WC
       PRAMIN VRAM scrubbing and readback verification.
 
   status [bdf]
-      Show vgpu_rs module status, active mdev UUIDs/types, available instances
-      (pci-1g, pci-2g, pci-4g, pci-8g), and recent vgpu_rs dmesg warnings/errors.
+      Show vgpu_rs module status, active mdev UUIDs/types, and the available
+      instances of whatever mdev types are registered (by default pci-1g,
+      pci-2g, pci-4g, pci-8g), plus recent vgpu_rs dmesg warnings/errors.
 
   unload <bdf> [--force]
       Refuse if active mdevs remain unless --force is passed (which removes
@@ -627,11 +632,17 @@ cmd_load() {
     require_root
     local raw_bdf=""
     local do_unbind=0
+    local profiles_arg=""
 
     while [[ $# -gt 0 ]]; do
         case "$1" in
             --unbind)
                 do_unbind=1
+                ;;
+            --profiles)
+                [[ $# -ge 2 ]] || die "Option --profiles requires a value."
+                profiles_arg="$2"
+                shift
                 ;;
             -h|--help)
                 usage
@@ -651,7 +662,7 @@ cmd_load() {
         shift
     done
 
-    [[ -n "${raw_bdf}" ]] || die "Usage: vgpu-rs-ctl.sh load <bdf> [--unbind]"
+    [[ -n "${raw_bdf}" ]] || die "Usage: vgpu-rs-ctl.sh load <bdf> [--unbind] [--profiles <list>]"
     local bdf
     bdf="$(normalize_bdf "${raw_bdf}")"
     local pci_dev="/sys/bus/pci/devices/${bdf}"
@@ -708,11 +719,21 @@ cmd_load() {
     mark="$(dmesg_line_count)"
 
     if [[ -f "${KO_FILE}" ]]; then
-        info "Loading ${KO_FILE} (bdf=${bdf} hazard_ack=1 boot_gsp=1)..."
-        insmod "${KO_FILE}" "bdf=${bdf}" hazard_ack=1 boot_gsp=1
+        if [[ -n "${profiles_arg}" ]]; then
+            info "Loading ${KO_FILE} (bdf=${bdf} hazard_ack=1 boot_gsp=1 profiles=${profiles_arg})..."
+            insmod "${KO_FILE}" "bdf=${bdf}" hazard_ack=1 boot_gsp=1 "profiles=${profiles_arg}"
+        else
+            info "Loading ${KO_FILE} (bdf=${bdf} hazard_ack=1 boot_gsp=1)..."
+            insmod "${KO_FILE}" "bdf=${bdf}" hazard_ack=1 boot_gsp=1
+        fi
     else
-        info "Loading installed module ${MOD_NAME} via modprobe (bdf=${bdf} hazard_ack=1 boot_gsp=1)..."
-        modprobe "${MOD_NAME}" "bdf=${bdf}" hazard_ack=1 boot_gsp=1
+        if [[ -n "${profiles_arg}" ]]; then
+            info "Loading installed module ${MOD_NAME} via modprobe (bdf=${bdf} hazard_ack=1 boot_gsp=1 profiles=${profiles_arg})..."
+            modprobe "${MOD_NAME}" "bdf=${bdf}" hazard_ack=1 boot_gsp=1 "profiles=${profiles_arg}"
+        else
+            info "Loading installed module ${MOD_NAME} via modprobe (bdf=${bdf} hazard_ack=1 boot_gsp=1)..."
+            modprobe "${MOD_NAME}" "bdf=${bdf}" hazard_ack=1 boot_gsp=1
+        fi
     fi
 
     # Verify mdev_supported_types appear.
@@ -728,39 +749,67 @@ cmd_load() {
         die "Module loaded, but ${types_dir} did not appear."
     fi
 
-    local missing_types=()
-    local t
-    for t in pci-1g pci-2g pci-4g pci-8g; do
-        if [[ ! -d "${types_dir}/${t}" ]]; then
-            missing_types+=("${t}")
+    if [[ -n "${profiles_arg}" ]]; then
+        # A custom profiles= set registers operator-chosen sizes, so we cannot
+        # know the exact type names in advance.  Wait for at least one mdev type
+        # (rather than the fixed built-in four) to appear.
+        local any=0
+        local cand
+        waited=0
+        while [[ "${waited}" -lt 40 ]]; do
+            any=0
+            for cand in "${types_dir}"/*/; do
+                if [[ -d "${cand}" ]]; then
+                    any=1
+                    break
+                fi
+            done
+            [[ "${any}" -eq 1 ]] && break
+            sleep 0.25
+            waited=$((waited + 1))
+        done
+        if [[ "${any}" -eq 0 ]]; then
+            dmesg_since_line "${mark}" | grep -E 'vgpu_rs' | tail -n 20 >&2 || true
+            die "Module loaded with profiles='${profiles_arg}', but no mdev type appeared under ${types_dir}."
         fi
-    done
-    if [[ "${#missing_types[@]}" -gt 0 ]]; then
-        die "Missing expected mdev type(s) under ${types_dir}: ${missing_types[*]}"
+    else
+        local missing_types=()
+        local t
+        for t in pci-1g pci-2g pci-4g pci-8g; do
+            if [[ ! -d "${types_dir}/${t}" ]]; then
+                missing_types+=("${t}")
+            fi
+        done
+        if [[ "${#missing_types[@]}" -gt 0 ]]; then
+            die "Missing expected mdev type(s) under ${types_dir}: ${missing_types[*]}"
+        fi
     fi
 
     info "Loaded ${MOD_NAME} on ${bdf}; available mdev types:"
-    for t in pci-1g pci-2g pci-4g pci-8g; do
+    local t cand
+    for cand in "${types_dir}"/*/; do
+        [[ -d "${cand}" ]] || continue
+        t="${cand%/}"
         local avail desc
-        avail="$(cat "${types_dir}/${t}/available_instances" 2>/dev/null || printf '?')"
-        desc="$(tr '\n' ' ' < "${types_dir}/${t}/description" 2>/dev/null || true)"
-        printf '  %-8s available=%s  %s\n' "${t}" "${avail}" "${desc}"
+        avail="$(cat "${t}/available_instances" 2>/dev/null || printf '?')"
+        desc="$(tr '\n' ' ' < "${t}/description" 2>/dev/null || true)"
+        printf '  %-8s available=%s  %s\n' "${t##*/}" "${avail}" "${desc}"
     done
 }
 
 cmd_create() {
     require_root
-    [[ $# -ge 2 && $# -le 3 ]] || die "Usage: vgpu-rs-ctl.sh create <bdf> <1g|2g|4g|8g> [uuid]"
+    [[ $# -ge 2 && $# -le 3 ]] || die "Usage: vgpu-rs-ctl.sh create <bdf> <size> [uuid]   (size e.g. 1g|7g|pci-7g|7168m)"
 
     local bdf profile mtype uuid
     bdf="$(normalize_bdf "$1")"
     profile="$2"
+    # Accept "7g", "pci-7g", or "7168m" and normalize to the sysfs directory
+    # name.  The mdev core names the directory "<driver>/<dev>-<sysfs_name>", so
+    # a sysfs_name of "7g" is exposed as "pci-7g" (matching the built-in types).
     case "${profile}" in
-        1g|pci-1g) mtype="pci-1g" ;;
-        2g|pci-2g) mtype="pci-2g" ;;
-        4g|pci-4g) mtype="pci-4g" ;;
-        8g|pci-8g) mtype="pci-8g" ;;
-        *) die "Invalid profile '${profile}' (expected 1g, 2g, 4g, or 8g)." ;;
+        pci-*) mtype="${profile}" ;;
+        *)     mtype="pci-${profile}" ;;
     esac
 
     if [[ $# -eq 3 ]]; then
@@ -863,14 +912,14 @@ cmd_status() {
     printf '\n=== Supported mdev Types ===\n'
     if [[ -n "${bdf}" && -d "/sys/bus/pci/devices/${bdf}/mdev_supported_types" ]]; then
         local types_dir="/sys/bus/pci/devices/${bdf}/mdev_supported_types"
-        local t
-        for t in pci-1g pci-2g pci-4g pci-8g; do
-            if [[ -d "${types_dir}/${t}" ]]; then
-                local avail desc
-                avail="$(cat "${types_dir}/${t}/available_instances" 2>/dev/null || printf '?')"
-                desc="$(tr '\n' ' ' < "${types_dir}/${t}/description" 2>/dev/null || true)"
-                printf '%-8s parent=%s available=%s  %s\n' "${t}" "${bdf}" "${avail}" "${desc}"
-            fi
+        local t cand
+        for cand in "${types_dir}"/*/; do
+            [[ -d "${cand}" ]] || continue
+            t="${cand%/}"
+            local avail desc
+            avail="$(cat "${t}/available_instances" 2>/dev/null || printf '?')"
+            desc="$(tr '\n' ' ' < "${t}/description" 2>/dev/null || true)"
+            printf '%-8s parent=%s available=%s  %s\n' "${t##*/}" "${bdf}" "${avail}" "${desc}"
         done
     else
         printf '(none - vgpu_rs not loaded or BDF not specified)\n'

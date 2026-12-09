@@ -55,6 +55,29 @@ static bool rebar_bar1 = true;
 module_param(rebar_bar1, bool, 0444);
 MODULE_PARM_DESC(rebar_bar1, "Resize PF BAR1 via native PCIe ReBAR (8 GiB -> 4 GiB fallback) for 24x256 MiB EPT BAR1 (default 1)");
 
+static char *profiles = "";
+module_param(profiles, charp, 0444);
+MODULE_PARM_DESC(profiles, "Comma-separated mdev VRAM slice sizes, each <N>g (GiB) or <N>m (MiB), e.g. 7g,3g,2g,1g or 7168m,2048m (default empty: built-in 1g/2g/4g/8g; max 8 entries, each >= 1 GiB and 2 MiB aligned)");
+
+const char *vgpu_rs_profiles_param(void)
+{
+	return profiles;
+}
+
+/* Detected chip short name used in cosmetic log lines that currently hardcode
+ * a chip (e.g. the GA102 INIT_DONE banner printed for GA106). */
+static const char *kmod_chip_name(u32 profile_id)
+{
+	switch (profile_id) {
+	case VGPU_PROFILE_GB202_RTX5090:
+		return "GB202";
+	case VGPU_PROFILE_GA106_RTX3060:
+		return "GA106";
+	default:
+		return "GA102";
+	}
+}
+
 #define REG_PMC_BOOT_0_PROBE    0x00000000u
 #define REG_PMC_BOOT_42_PROBE   0x00000a00u
 #define VGPU_BAR0_ID_PROBE_LEN  0x00001000u
@@ -2075,7 +2098,8 @@ static int run_m3_1_full_boot(struct vgpu_rs_dev *d,
 		goto err_hw;
 	}
 
-	pr_info("vgpu_rs: M3.1 GA102 570.144 GSP-RM INIT_DONE PASS on %s (state=%u WPR2_LO=0x%08x WPR2_HI=0x%08x)\n",
+	pr_info("vgpu_rs: M3.1 %s 570.144 GSP-RM INIT_DONE PASS on %s (state=%u WPR2_LO=0x%08x WPR2_HI=0x%08x)\n",
+		kmod_chip_name(d->chip.profile_id),
 		pci_name(d->pdev), vgpu_boot_state(&d->boot),
 		kmod_mmio_read32(d, d->chip.reg_wpr2_addr_lo),
 		kmod_mmio_read32(d, d->chip.reg_wpr2_addr_hi));
