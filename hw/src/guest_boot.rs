@@ -20,7 +20,7 @@ use core::cell::Cell;
 
 use vgpu_core::types::WIN_2M;
 
-use crate::chip::{GA102_GUEST_IDENTITY, GB202_GUEST_IDENTITY, GuestIdentityProfile};
+use crate::chip::{GA102_GUEST_IDENTITY, GA106_GUEST_IDENTITY, GB202_GUEST_IDENTITY, GuestIdentityProfile};
 use crate::gb202::{
     FALCON_RESET_PLM_ALL_ENABLED, GB202_FSP_BOOT_COMPLETE_OK, MCTP_HDR_SINGLE_PACKET,
     MCTP_MSG_TYPE_VENDOR_PCI, MCTP_VENDOR_ID_NV, NVDM_TYPE_COT, NVDM_TYPE_FSP_RESPONSE,
@@ -358,6 +358,13 @@ impl GuestBar0Model {
     #[must_use]
     pub fn new_gb202(fb_bytes: u64) -> Self {
         Self::new_with_identity(fb_bytes, GB202_GUEST_IDENTITY)
+    }
+
+    /// Create a new GA106 RTX 3060 (12 GB LHR) BAR0 model seeded for a guest
+    /// with `fb_bytes` of VRAM using the GA106 guest-visible identity.
+    #[must_use]
+    pub fn new_ga106(fb_bytes: u64) -> Self {
+        Self::new_with_identity(fb_bytes, GA106_GUEST_IDENTITY)
     }
 
     /// Create a new BAR0 model with an explicit guest-visible identity profile

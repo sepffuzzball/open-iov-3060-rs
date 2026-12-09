@@ -174,6 +174,7 @@ pub unsafe extern "C" fn vgpu_guest_bar0_init_profile(
     }
     let model = match profile_from_id(profile_id) {
         Some(SupportedProfile::Ga102Rtx3090) => GuestBar0Model::new(fb_bytes),
+        Some(SupportedProfile::Ga106Rtx3060) => GuestBar0Model::new_ga106(fb_bytes),
         Some(SupportedProfile::Gb202Rtx5090) => GuestBar0Model::new_gb202(fb_bytes),
         None => return VGPU_ERR_INVAL,
     };

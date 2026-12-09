@@ -14,10 +14,10 @@
 use vgpu_core::arch::{BootProtocol, GpuSeries, MmuFormat, RpcAbiVersion, SupportedProfile};
 use vgpu_hw::chip::{
     ChipId, FirmwareManifestId, GA102_DESCRIPTOR, GA102_FW_MANIFEST, GA102_GUEST_IDENTITY,
-    GA102_REG_MAP, GuestIdentityProfile, MeasuredPfResources, chip_from_arch_impl, chip_series,
-    firmware_manifest_for_id, unsupported_chip_descriptor,
+    GA102_REG_MAP, GA106_DESCRIPTOR, GA106_GUEST_IDENTITY, GuestIdentityProfile, MeasuredPfResources,
+    chip_from_arch_impl, chip_series, firmware_manifest_for_id, unsupported_chip_descriptor,
 };
-use vgpu_hw::ga102::{GA102_PMC_BOOT_0, GA102_PMC_BOOT_42};
+use vgpu_hw::ga102::{GA102_PMC_BOOT_0, GA102_PMC_BOOT_42, GA106_PMC_BOOT_0, GA106_PMC_BOOT_42};
 use vgpu_hw::guest_boot::{GuestBar0Model, REG_PMC_BOOT_0, REG_PMC_BOOT_42};
 use vgpu_hw::host_boot::{HostBootFsm, HostBootState};
 
@@ -117,6 +117,54 @@ fn ga102_descriptor_guest_identity_and_fsm_match_b8e7397_baseline() {
         usable_fb_bytes: 24 << 30,
     };
     assert_eq!(pf_res.negotiated_bar1_len, 8 << 30);
+}
+
+#[test]
+fn ga106_descriptor_shares_ga102_hal_and_identity() {
+    // GA106 shares the GA102 caps, firmware manifest, and register map bit-for-bit.
+    assert_eq!(GA106_DESCRIPTOR.chip_id, ChipId::Ga106);
+    assert_eq!(GA106_DESCRIPTOR.series, GpuSeries::Ampere30);
+    assert_eq!(GA106_DESCRIPTOR.profile, Some(SupportedProfile::Ga106Rtx3060));
+    let ga106_caps = GA106_DESCRIPTOR.caps.unwrap();
+    let ga102_caps = GA102_DESCRIPTOR.caps.unwrap();
+    assert_eq!(ga106_caps.mmu_format, ga102_caps.mmu_format);
+    assert_eq!(ga106_caps.boot_protocol, ga102_caps.boot_protocol);
+    assert_eq!(ga106_caps.rpc_abi, ga102_caps.rpc_abi);
+    assert_eq!(ga106_caps.gpu_va_bits, 49);
+    assert_eq!(ga106_caps.gpfifo_va_bits, 40);
+    assert_eq!(ga106_caps.dma_mask_bits, 40);
+    assert_eq!(ga106_caps.bar0_min_size, 0x0100_0000);
+    assert!(ga106_caps.supports_rebar_bar1);
+
+    // Register map is the GA102 map, not a copy.
+    assert_eq!(GA106_DESCRIPTOR.regs, Some(GA102_REG_MAP));
+    assert_eq!(GA106_DESCRIPTOR.fw_manifest, FirmwareManifestId::Ga102R570_144);
+    assert_eq!(GA106_DESCRIPTOR.guest_id, Some(GA106_GUEST_IDENTITY));
+
+    // Guest PCI/BAR0 identity pins (RTX 3060 12 GB LHR / Asus 0x1043:0x8818).
+    assert_eq!(GA106_GUEST_IDENTITY.pci_vendor, 0x10de);
+    assert_eq!(GA106_GUEST_IDENTITY.pci_device, 0x2504);
+    assert_eq!(GA106_GUEST_IDENTITY.pci_subsys_vendor, 0x1043);
+    assert_eq!(GA106_GUEST_IDENTITY.pci_subsys_device, 0x8818);
+    assert_eq!(GA106_GUEST_IDENTITY.pci_rev, 0xa1);
+    assert_eq!(GA106_GUEST_IDENTITY.bar0_pmc_boot_0, GA106_PMC_BOOT_0);
+    assert_eq!(GA106_GUEST_IDENTITY.bar0_pmc_boot_42, GA106_PMC_BOOT_42);
+
+    // GuestBar0Model GA106 constructor reproduces the explicit-identity model.
+    let m_ga106 = GuestBar0Model::new_ga106(12u64 << 30);
+    let m_explicit = GuestBar0Model::new_with_identity(12u64 << 30, GA106_GUEST_IDENTITY);
+    assert_eq!(m_ga106, m_explicit);
+    assert_eq!(m_ga106.mmio_read32_opt(REG_PMC_BOOT_0, 0), Some(GA106_PMC_BOOT_0));
+    assert_eq!(m_ga106.mmio_read32_opt(REG_PMC_BOOT_42, 0), Some(GA106_PMC_BOOT_42));
+
+    // HostBootFsm routes GA106 through the same booter/GSP/RM states as GA102.
+    let fsm = HostBootFsm::for_profile(SupportedProfile::Ga106Rtx3060);
+    assert_eq!(fsm.profile(), SupportedProfile::Ga106Rtx3060);
+    assert_eq!(fsm.state(), HostBootState::Unchecked);
+
+    // GA106 silicon decodes to the GA106 chip id and Ampere30 series.
+    assert_eq!(chip_from_arch_impl(0x176), ChipId::Ga106);
+    assert_eq!(chip_series(ChipId::Ga106), GpuSeries::Ampere30);
 }
 
 #[test]

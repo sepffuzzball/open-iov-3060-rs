@@ -26,8 +26,9 @@ use vgpu_core::arch::{
 
 use crate::ga102::{
     BAR0_SIZE, FW_BOOTER_LOAD_PATH, FW_BOOTER_UNLOAD_PATH, FW_BOOTLOADER_PATH, FW_GSP_PATH,
-    GA102_ARCH_IMPL, GA102_PMC_BOOT_0, GA102_PMC_BOOT_42, MMU_INV_TRIGGER_ALL, PCI_DEVICE_GA102,
-    PCI_REV_A1, PCI_VENDOR_NVIDIA, PMC_BOOT_0_ARCH_IMPL_MASK,
+    GA102_ARCH_IMPL, GA102_PMC_BOOT_0, GA102_PMC_BOOT_42, GA106_ARCH_IMPL, GA106_PMC_BOOT_0,
+    GA106_PMC_BOOT_42, MMU_INV_TRIGGER_ALL, PCI_DEVICE_GA102, PCI_DEVICE_GA106, PCI_REV_A1,
+    PCI_VENDOR_NVIDIA, PMC_BOOT_0_ARCH_IMPL_MASK,
     PMC_BOOT_0_ARCH_IMPL_SHIFT, PRAMIN_SIZE, REG_FUSE_GSP_DEBUG_DIS, REG_FUSE_GSP_UCODE1,
     REG_FUSE_SEC2_UCODE1, REG_GFW_BOOT_PROGRESS, REG_GSP_RISCV_CPUCTL, REG_LOCAL_MEMORY_RANGE,
     REG_MMU_INV_HI, REG_MMU_INV_LO, REG_MMU_INV_TRIGGER, REG_PBUS_BAR0_WINDOW, REG_PMC_BOOT_0,
@@ -390,6 +391,17 @@ pub const GB202_GUEST_IDENTITY: GuestIdentityProfile = GuestIdentityProfile {
     bar0_pmc_boot_42: GB202_PMC_BOOT_42,
 };
 
+/// Validated GA106 RTX 3060 12 GB LHR guest-visible identity.
+pub const GA106_GUEST_IDENTITY: GuestIdentityProfile = GuestIdentityProfile {
+    pci_vendor: PCI_VENDOR_NVIDIA,
+    pci_device: PCI_DEVICE_GA106,
+    pci_subsys_vendor: 0x1043,
+    pci_subsys_device: 0x8818,
+    pci_rev: PCI_REV_A1,
+    bar0_pmc_boot_0: GA106_PMC_BOOT_0,
+    bar0_pmc_boot_42: GA106_PMC_BOOT_42,
+};
+
 /// Static compile-time descriptor for a GPU chip.
 ///
 /// Unsupported chips carry diagnostic identity (`chip_id`, `series`) with
@@ -425,6 +437,30 @@ pub const GA102_DESCRIPTOR: ChipDescriptor = ChipDescriptor {
     fw_manifest: FirmwareManifestId::Ga102R570_144,
     regs: Some(GA102_REG_MAP),
     guest_id: Some(GA102_GUEST_IDENTITY),
+};
+
+/// Validated static descriptor for GA106 RTX 3060 12 GB LHR (`10de:2504`, `570.144`).
+///
+/// GA106 shares the GA102 caps, firmware manifest (`Ga102R570_144`), register
+/// map, and boot path. Only the guest-visible PCI identity differs.
+pub const GA106_DESCRIPTOR: ChipDescriptor = ChipDescriptor {
+    chip_id: ChipId::Ga106,
+    series: GpuSeries::Ampere30,
+    profile: Some(SupportedProfile::Ga106Rtx3060),
+    caps: Some(ProfileCaps {
+        series: GpuSeries::Ampere30,
+        mmu_format: MmuFormat::GmmuV2,
+        boot_protocol: BootProtocol::AmpereBooterHs,
+        rpc_abi: RpcAbiVersion::R570_144,
+        gpu_va_bits: 49,
+        gpfifo_va_bits: 40,
+        dma_mask_bits: 40,
+        bar0_min_size: BAR0_SIZE,
+        supports_rebar_bar1: true,
+    }),
+    fw_manifest: FirmwareManifestId::Ga102R570_144,
+    regs: Some(GA102_REG_MAP),
+    guest_id: Some(GA106_GUEST_IDENTITY),
 };
 
 /// Validated static descriptor for GB202 RTX 5090 (`10de:2b85`, `570.144`).
@@ -478,12 +514,14 @@ pub struct MeasuredPfResources {
 /// Pure early PCI prefilter called immediately after BDF lookup and BEFORE
 /// power management, driver unbind, BAR1 resize, or MMIO mapping.
 ///
-/// Enables ONLY validated PCI IDs: `10de:2204` (GA102 RTX 3090) and
-/// `10de:2b85` (GB202 RTX 5090).
+/// Enables ONLY validated PCI IDs: `10de:2204` (GA102 RTX 3090),
+/// `10de:2504` (GA106 RTX 3060 12 GB LHR), and `10de:2b85` (GB202 RTX 5090).
 #[must_use]
 pub const fn pci_is_supported_candidate(pci_vendor: u16, pci_device: u16) -> bool {
     pci_vendor == PCI_VENDOR_NVIDIA
-        && (pci_device == PCI_DEVICE_GA102 || pci_device == PCI_DEVICE_GB202)
+        && (pci_device == PCI_DEVICE_GA102
+            || pci_device == PCI_DEVICE_GA106
+            || pci_device == PCI_DEVICE_GB202)
 }
 
 /// Inputs to silicon identity detection after BAR0 is legally mapped for read.
@@ -578,6 +616,19 @@ pub fn detect_chip(input: &ChipProbeInput) -> Result<DetectedChip, ChipDetectErr
                 caps,
                 regs: GA102_REG_MAP,
                 guest_id: GA102_GUEST_IDENTITY,
+                boot0: b0,
+                boot42: b42,
+            })
+        }
+        (PCI_DEVICE_GA106, ChipId::Ga106) if arch_impl == GA106_ARCH_IMPL => {
+            let profile = SupportedProfile::Ga106Rtx3060;
+            let caps = profile_caps(profile);
+            Ok(DetectedChip {
+                descriptor: GA106_DESCRIPTOR,
+                profile,
+                caps,
+                regs: GA102_REG_MAP,
+                guest_id: GA106_GUEST_IDENTITY,
                 boot0: b0,
                 boot42: b42,
             })
@@ -708,6 +759,52 @@ mod tests {
         assert_eq!(b42.arch_impl_10b, 0x172);
         assert_eq!(b42.major_rev, 0xa);
         assert_eq!(b42.minor_rev, 0x1);
+
+        // Real GA106 RTX 3060 12 GB LHR fixture (0x176 chip-id) decodes and admits.
+        let a0 = decode_pmc_boot_0(GA106_PMC_BOOT_0);
+        let a42 = decode_pmc_boot_42(GA106_PMC_BOOT_42);
+        assert_eq!(a0.arch_impl_9b, 0x176);
+        assert_eq!(a0.arch_impl_10b, 0x176);
+        assert_eq!(a0.major_rev, 0xa);
+        assert_eq!(a0.minor_rev, 0x1);
+        assert_eq!(a42.arch_6b, 0x17);
+        assert_eq!(a42.impl_4b, 0x6);
+        assert_eq!(a42.arch_impl_10b, 0x176);
+        assert_eq!(chip_from_arch_impl(a42.arch_impl_10b), ChipId::Ga106);
+
+        let ga106_det = detect_chip(&ChipProbeInput {
+            pci_vendor: PCI_VENDOR_NVIDIA,
+            pci_device: PCI_DEVICE_GA106,
+            boot0: RegReadState::Valid(GA106_PMC_BOOT_0),
+            boot42: RegReadState::Valid(GA106_PMC_BOOT_42),
+        })
+        .unwrap();
+        assert_eq!(ga106_det.profile, SupportedProfile::Ga106Rtx3060);
+        assert_eq!(ga106_det.descriptor, GA106_DESCRIPTOR);
+        assert_eq!(ga106_det.regs, GA102_REG_MAP);
+        assert_eq!(ga106_det.guest_id, GA106_GUEST_IDENTITY);
+        assert_eq!(ga106_det.regs.pramin_base, REG_PRAMIN_BASE);
+        assert_eq!(ga106_det.guest_id.pci_device, 0x2504);
+        assert_eq!(ga106_det.guest_id.pci_subsys_vendor, 0x1043);
+        assert_eq!(ga106_det.guest_id.pci_subsys_device, 0x8818);
+
+        // GA102 PCI paired with GA106 silicon (and vice versa) MUST fail closed.
+        let cross_ga106 = detect_chip(&ChipProbeInput {
+            pci_vendor: PCI_VENDOR_NVIDIA,
+            pci_device: PCI_DEVICE_GA102,
+            boot0: RegReadState::Valid(GA106_PMC_BOOT_0),
+            boot42: RegReadState::Valid(GA106_PMC_BOOT_42),
+        })
+        .unwrap_err();
+        assert_eq!(cross_ga106, ChipDetectError::UnsupportedSilicon(ChipId::Ga106));
+        let cross_ga102 = detect_chip(&ChipProbeInput {
+            pci_vendor: PCI_VENDOR_NVIDIA,
+            pci_device: PCI_DEVICE_GA106,
+            boot0: RegReadState::Valid(GA102_PMC_BOOT_0),
+            boot42: RegReadState::Valid(GA102_PMC_BOOT_42),
+        })
+        .unwrap_err();
+        assert_eq!(cross_ga102, ChipDetectError::UnsupportedSilicon(ChipId::Ga102));
 
         // Two BOOT_0 values differing ONLY in bit 8 (ARCHITECTURE_1 MSB) MUST decode differently!
         let b0_bit8 = decode_pmc_boot_0(GA102_PMC_BOOT_0 | (1u32 << 8));
@@ -911,6 +1008,7 @@ mod tests {
             (0x10deu16, 0x1e04u16), // RTX 2080 Ti (TU102)
             (0x10deu16, 0x2206u16), // RTX 3080 (GA102 different SKU)
             (0x10deu16, 0x2484u16), // RTX 3070 (GA104)
+            (0x10deu16, 0x2503u16), // GA106 RTX 3060 non-LHR SKU (not supported)
             (0x10deu16, 0x2684u16), // RTX 4090 (AD102)
             (0x10deu16, 0x2c02u16), // RTX 5080 (GB203)
             (0x8086u16, 0x2204u16), // non-NVIDIA vendor with matching device ID
@@ -1013,6 +1111,27 @@ mod tests {
         assert_eq!(det_gb.regs, GB202_REG_MAP);
         assert_eq!(det_gb.guest_id, GB202_GUEST_IDENTITY);
         assert_eq!(ok_gb.fw_requests, 3);
+
+        // 6. Valid GA106 RTX 3060 12 GB LHR (10de:2504 + 0x176) runs the same
+        //    order as GA102 (rebar -> perm_map -> clean -> bus_master -> 4x fw)
+        //    and exposes the GA106 guest identity. It shares GA102_REG_MAP.
+        let mut ok_ga106 = FakeProbe::new(
+            PCI_VENDOR_NVIDIA,
+            PCI_DEVICE_GA106,
+            RegReadState::Valid(GA106_PMC_BOOT_0),
+            RegReadState::Valid(GA106_PMC_BOOT_42),
+        );
+        let det_ga106 = run_probe_admission(&mut ok_ga106).unwrap();
+        assert_eq!(det_ga106.profile, SupportedProfile::Ga106Rtx3060);
+        assert_eq!(det_ga106.regs, GA102_REG_MAP);
+        assert_eq!(det_ga106.guest_id, GA106_GUEST_IDENTITY);
+        assert_eq!(ok_ga106.resizes, 1);
+        assert_eq!(ok_ga106.perm_bar0_enables, 1);
+        assert_eq!(ok_ga106.fw_requests, 4);
+        assert_eq!(
+            &ok_ga106.seq[..ok_ga106.seq_len],
+            &[1, 2, 3, 4, 5, 6, 7, 8, 9, 9, 9, 9]
+        );
 
         // Cross-pair (10de:2b85 with GA102 silicon) MUST fail closed!
         let mut cross_p = FakeProbe::new(

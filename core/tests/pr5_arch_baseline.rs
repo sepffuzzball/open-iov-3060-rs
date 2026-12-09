@@ -15,7 +15,8 @@
 use vgpu_core::allowlist::{Action, classify_alloc_class, engine_runlist_allowed};
 use vgpu_core::arch::{
     BootProtocol, GA102_VA_DOMAIN_LIMIT, GB202_VA_DOMAIN_LIMIT, GpuSeries, MmuFormat,
-    RpcAbiVersion, SupportedProfile, VGPU_PROFILE_GA102_RTX3090, VGPU_PROFILE_GB202_RTX5090,
+    RpcAbiVersion, SupportedProfile, VGPU_PROFILE_GA102_RTX3090, VGPU_PROFILE_GA106_RTX3060,
+    VGPU_PROFILE_GB202_RTX5090,
     VGPU_PROFILE_NONE, profile_allowlist_alloc_class, profile_caps, profile_classify_alloc_kind,
     profile_engine_runlist_allowed, profile_from_id, profile_is_ce_class,
     profile_shadow_chan_child_allowed, profile_shadow_launch_dma_valid, profile_to_id,
@@ -35,14 +36,17 @@ fn ga102_profile_matches_baseline_exhaustively_and_none_fails_closed() {
 
     // Wire ID roundtrip & fail-closed decoding for all unknown IDs.
     let p_blackwell = Some(SupportedProfile::Gb202Rtx5090);
+    let p_ga106 = Some(SupportedProfile::Ga106Rtx3060);
     assert_eq!(profile_from_id(VGPU_PROFILE_NONE), None);
     assert_eq!(profile_from_id(VGPU_PROFILE_GA102_RTX3090), p_ampere);
+    assert_eq!(profile_from_id(VGPU_PROFILE_GA106_RTX3060), p_ga106);
     assert_eq!(profile_from_id(VGPU_PROFILE_GB202_RTX5090), p_blackwell);
     assert_eq!(profile_to_id(None), VGPU_PROFILE_NONE);
     assert_eq!(profile_to_id(p_ampere), VGPU_PROFILE_GA102_RTX3090);
+    assert_eq!(profile_to_id(p_ga106), VGPU_PROFILE_GA106_RTX3060);
     assert_eq!(profile_to_id(p_blackwell), VGPU_PROFILE_GB202_RTX5090);
     let ga102 = p_ampere;
-    for id in [3u32, 20, 30, 40, 50, 60, u32::MAX] {
+    for id in [20u32, 30, 40, 50, 60, u32::MAX] {
         assert_eq!(profile_from_id(id), None);
     }
 

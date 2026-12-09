@@ -1305,6 +1305,7 @@ int32_t  vgpu_ce_shadow_build_restore_pb_v1(uint32_t *out_pb, uint32_t out_cap_d
 #define VGPU_PROFILE_NONE             0u
 #define VGPU_PROFILE_GA102_RTX3090    1u
 #define VGPU_PROFILE_GB202_RTX5090    2u
+#define VGPU_PROFILE_GA106_RTX3060    3u
 
 #define VGPU_MMU_FORMAT_NONE          0u
 #define VGPU_MMU_FORMAT_GMMU_V2       2u

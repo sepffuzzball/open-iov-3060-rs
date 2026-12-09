@@ -18,8 +18,8 @@ echo "==> [2/5] cargo clippy (--offline, all-targets, -D warnings)"
 cargo clippy --offline --all-targets -- -D warnings
 
 if [ -n "$VERUS_BIN" ]; then
-  echo "==> [3/5] verus core/src/lib.rs"
-  "$VERUS_BIN" --crate-type=lib core/src/lib.rs
+  echo "==> [3/5] verus core/src/lib.rs (via scripts/run-verus.sh)"
+  "$ROOT/scripts/run-verus.sh" --crate-type=lib core/src/lib.rs
 elif [ "$STRICT_VERIFY" = "1" ]; then
   echo "==> [3/5] verus: MISSING (STRICT_VERIFY=1 forbids skipping)" >&2
   exit 1

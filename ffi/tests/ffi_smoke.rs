@@ -25,7 +25,8 @@ use vgpu_ffi::{
     VGPU_ALLOW_KIND_RPC_FN, VGPU_BOOT_STATE_BOARD_CLEAN, VGPU_BOOT_STATE_BOOTER_LOADED,
     VGPU_BOOT_STATE_FWSEC_FRTS_DONE, VGPU_BOOT_STATE_INVALID, VGPU_BOOT_STATE_PREBOOT_RPCS_QUEUED,
     VGPU_BOOT_STATE_RM_INIT_DONE, VGPU_BOOT_STATE_TORN_DOWN, VGPU_BOOT_STATE_UNCHECKED,
-    VGPU_CE_VERDICT_PHYS_LAUNCH, VGPU_CHIP_PROFILE_GA102_RTX3090, VGPU_CHIP_PROFILE_NONE,
+    VGPU_CE_VERDICT_PHYS_LAUNCH, VGPU_CHIP_PROFILE_GA102_RTX3090, VGPU_CHIP_PROFILE_GA106_RTX3060,
+    VGPU_CHIP_PROFILE_NONE,
     VGPU_ERR_DENIED, VGPU_ERR_DIRTY_BOARD, VGPU_ERR_INVAL, VGPU_ERR_PRI, VGPU_ERR_UNSUPPORTED,
     VGPU_FW_MANIFEST_GA102_570_144, VGPU_OK, VGPU_POLICY_ENFORCED,
     VGPU_POLICY_PASSTHROUGH_RECORD, VGPU_POLICY_SHADOW_VERIFY, VGPU_REG_STATE_FAILED,
@@ -52,7 +53,8 @@ use vgpu_ffi::{
 };
 use vgpu_hw::ga102::{
     FALCON_CPUCTL_HALTED, FALCON_CPUCTL_STARTCPU, FALCON_HWCFG2_RISCV_PRESENT,
-    FUSE_DEBUG_DIS_PROD_BIT, GA102_PMC_BOOT_0, GFW_BOOT_PROGRESS_OK, GSP_MAILBOX0_SUSPENDED,
+    FUSE_DEBUG_DIS_PROD_BIT, GA102_PMC_BOOT_0, GA106_PMC_BOOT_0, GA106_PMC_BOOT_42,
+    GFW_BOOT_PROGRESS_OK, GSP_MAILBOX0_SUSPENDED,
     PTIMER_PLM_WRITE_BIT, REG_FUSE_GSP_DEBUG_DIS, REG_GFW_BOOT_PLM, REG_GFW_BOOT_PROGRESS,
     REG_GSP_CPUCTL, REG_GSP_HWCFG2, REG_GSP_MAILBOX0, REG_GSP_RISCV_CPUCTL, REG_PMC_BOOT_0,
     REG_PTIMER_PLM, REG_SEC2_CPUCTL, REG_SEC2_HWCFG2, REG_SEC2_MAILBOX0, REG_VBIOS_SCRATCH_0E,
@@ -795,8 +797,10 @@ fn ce_shadow_completion_ends_on_sem_execute_and_next_batch_restores_sticky_regs(
 fn chip_detect_and_fw_paths_ffi_fail_closed_and_match_ga102() {
     assert_eq!(vgpu_pci_candidate_v1(0x10de, 0x2204), VGPU_OK);
     assert_eq!(vgpu_pci_candidate_v1(0x10de, 0x2b85), VGPU_OK); // RTX 5090 (GB202)
+    assert_eq!(vgpu_pci_candidate_v1(0x10de, 0x2504), VGPU_OK); // RTX 3060 12 GB LHR (GA106)
     assert_eq!(vgpu_pci_candidate_v1(0x10de, 0x2c02), VGPU_ERR_UNSUPPORTED); // RTX 5080
     assert_eq!(vgpu_pci_candidate_v1(0x10de, 0x2684), VGPU_ERR_UNSUPPORTED); // RTX 4090
+    assert_eq!(vgpu_pci_candidate_v1(0x10de, 0x2503), VGPU_ERR_UNSUPPORTED); // GA106 non-LHR
     assert_eq!(vgpu_pci_candidate_v1(0x10de, 0x1e04), VGPU_ERR_UNSUPPORTED); // RTX 2080 Ti
 
     let mut info = VgpuChipInfoV1::default();
@@ -826,6 +830,31 @@ fn chip_detect_and_fw_paths_ffi_fail_closed_and_match_ga102() {
     assert_eq!(info.guest_pci_subsys_vendor, 0x1458);
     assert_eq!(info.guest_pci_subsys_device, 0x4044);
     assert_eq!(info.guest_pci_rev, 0xa1);
+
+    // Valid GA106 RTX 3060 12 GB LHR (0x2504 + 0x176 chip-id) runs the same
+    // decode and reports the GA106 profile with the GA106 guest identity.
+    let mut info_ga106 = VgpuChipInfoV1::default();
+    let ga106 = VgpuChipProbeV1 {
+        pci_vendor: 0x10de,
+        pci_device: 0x2504,
+        boot0_state: VGPU_REG_STATE_VALID,
+        boot0_raw: GA106_PMC_BOOT_0,
+        boot42_state: VGPU_REG_STATE_VALID,
+        boot42_raw: GA106_PMC_BOOT_42,
+    };
+    unsafe {
+        assert_eq!(vgpu_chip_detect_v1(&raw const ga106, &raw mut info_ga106), VGPU_OK);
+    }
+    assert_eq!(info_ga106.profile_id, VGPU_CHIP_PROFILE_GA106_RTX3060);
+    assert_eq!(info_ga106.fw_manifest_id, VGPU_FW_MANIFEST_GA102_570_144);
+    assert_eq!(info_ga106.gpu_va_bits, 49);
+    assert_eq!(info_ga106.gpfifo_va_bits, 40);
+    assert_eq!(info_ga106.dma_mask_bits, 40);
+    assert_eq!(info_ga106.guest_pci_vendor, 0x10de);
+    assert_eq!(info_ga106.guest_pci_device, 0x2504);
+    assert_eq!(info_ga106.guest_pci_subsys_vendor, 0x1043);
+    assert_eq!(info_ga106.guest_pci_subsys_device, 0x8818);
+    assert_eq!(info_ga106.guest_pci_rev, 0xa1);
 
     // Bit-8 difference in BOOT_0, bit-29 difference in BOOT_42, unread, failed/PRI,
     // and GB202 mismatch MUST fail closed with profile_id == 0!

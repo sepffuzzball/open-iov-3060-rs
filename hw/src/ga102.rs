@@ -32,6 +32,30 @@ pub const GA102_PMC_BOOT_0: u32 = 0xb720_00a1;
 /// Expected GA102 `NV_PMC_BOOT_42` value (`0x172a_1000`), used for HAL selection.
 pub const GA102_PMC_BOOT_42: u32 = 0x172a_1000;
 
+// ---------------------------------------------------------------------------
+// GA106 (RTX 3060 12 GB LHR) constants shared with the GA102 HAL
+// ---------------------------------------------------------------------------
+//
+// GA106 dispatches to the GA102 implementations for booter load/unload, GSP-RM
+// boot, and FWSEC. linux-firmware `nvidia/ga106/gsp` is a symlink to
+// `nvidia/ga102/gsp`, so the `570.144` blobs are bit-identical. Only the
+// `0x2504` LHR SKU is a supported target; the non-LHR `0x2503` is not.
+
+/// GA106 (RTX 3060 12 GB LHR) PCI device ID (`0x2504`).
+pub const PCI_DEVICE_GA106: u16 = 0x2504;
+
+/// GA106 architecture/implementation code in `PMC_BOOT_0[28:20]` (`0x176`).
+pub const GA106_ARCH_IMPL: u32 = 0x176;
+
+/// Expected GA106 `NV_PMC_BOOT_0` value (`0xb760_00a1`).
+pub const GA106_PMC_BOOT_0: u32 = 0xb760_00a1;
+
+/// Expected GA106 `NV_PMC_BOOT_42` value (`0x176a_1000`), used to seed the
+/// guest-visible identity. `detect_chip` decodes the `0x176` chip-id field from
+/// the register rather than requiring this exact full word, so this constant is
+/// informational/identity-only.
+pub const GA106_PMC_BOOT_42: u32 = 0x176a_1000;
+
 /// Pinned GSP firmware version string. Every wire struct layout (WPR meta,
 /// `GspSystemInfo`, VRPC 3.0, `PROMOTE_CTX`, GSCI) is pinned to `570.144`.
 pub const FW_VERSION: &str = "570.144";
@@ -602,6 +626,16 @@ pub const fn extract_arch_impl(pmc_boot_0: u32) -> u32 {
 #[must_use]
 pub const fn is_ga102_boot0(pmc_boot_0: u32) -> bool {
     !is_pri_error(pmc_boot_0) && extract_arch_impl(pmc_boot_0) == GA102_ARCH_IMPL
+}
+
+/// Returns `true` iff `pmc_boot_0` is not a PRI error and identifies GA106
+/// (`0x176`).
+///
+/// GA106 shares the GA102 boot path, so `check_clean_board` accepts either the
+/// GA102 (`0x172`) or GA106 (`0x176`) chip-id field through this predicate.
+#[must_use]
+pub const fn is_ga106_boot0(pmc_boot_0: u32) -> bool {
+    !is_pri_error(pmc_boot_0) && extract_arch_impl(pmc_boot_0) == GA106_ARCH_IMPL
 }
 
 /// Computes the BAR0 offset of the GSP ucode fuse register for 1-based

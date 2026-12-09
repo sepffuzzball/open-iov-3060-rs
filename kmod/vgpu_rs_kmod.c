@@ -1485,6 +1485,7 @@ static int run_m4_post_init(struct vgpu_rs_dev *d, u64 fb_bytes,
 	}
 
 	if (d->chip.profile_id == VGPU_PROFILE_GA102_RTX3090 ||
+	    d->chip.profile_id == VGPU_PROFILE_GA106_RTX3060 ||
 	    d->chip.profile_id == VGPU_PROFILE_GB202_RTX5090) {
 		rc = vgpu_rs_mdev_init(d);
 		if (rc)

@@ -23,7 +23,8 @@ use super::ce_ffi::{
     vgpu_ce_shadow_seal_v1, vgpu_ce_shadow_size_v1, vgpu_ce_shadow_stats_v1,
 };
 use super::chip_ffi::{
-    VGPU_CHIP_PROFILE_GA102_RTX3090, VGPU_CHIP_PROFILE_GB202_RTX5090, VGPU_CHIP_PROFILE_NONE,
+    VGPU_CHIP_PROFILE_GA102_RTX3090, VGPU_CHIP_PROFILE_GA106_RTX3060, VGPU_CHIP_PROFILE_GB202_RTX5090,
+    VGPU_CHIP_PROFILE_NONE,
     VGPU_FW_MANIFEST_GA102_570_144, VGPU_FW_MANIFEST_GB202_570_144, VGPU_REG_STATE_VALID,
     VgpuChipFwPathsV1, VgpuChipInfoV1, VgpuChipProbeV1, vgpu_chip_detect_v1,
     vgpu_chip_fw_paths_v1, vgpu_pci_candidate_v1,
@@ -951,6 +952,11 @@ fn prove_policy_roles_and_unknowns() {
             vgpu_profile_engine_runlist_v1(VGPU_CHIP_PROFILE_GA102_RTX3090, rl, 0, 1, 0, 1, 1),
             0
         );
+        // GA106 shares the GA102 runlist policy bit-for-bit.
+        assert_eq!(
+            vgpu_profile_engine_runlist_v1(VGPU_CHIP_PROFILE_GA106_RTX3060, rl, 0, 1, 0, 1, 1),
+            0
+        );
     }
     // GB202 SEC2 runlist 4 is unconditionally denied.
     assert_eq!(
@@ -1508,7 +1514,7 @@ fn prove_pci_candidate_and_chip_detect_v1() {
     let ven: u16 = kani::any();
     let dev: u16 = kani::any();
     let cand = vgpu_pci_candidate_v1(ven, dev);
-    if ven == 0x10de && (dev == 0x2204 || dev == 0x2b85) {
+    if ven == 0x10de && (dev == 0x2204 || dev == 0x2504 || dev == 0x2b85) {
         assert_eq!(cand, VGPU_OK);
     } else {
         assert_eq!(cand, VGPU_ERR_UNSUPPORTED);
@@ -1550,6 +1556,13 @@ fn prove_pci_candidate_and_chip_detect_v1() {
                 assert_eq!(probe.pci_device, 0x2204);
                 assert_eq!(boot0_10b, 0x172);
                 assert_eq!(boot42_10b, 0x172);
+                assert_eq!(info.gpu_va_bits, 49);
+                assert_eq!(info.gpfifo_va_bits, 40);
+                assert_eq!(info.dma_mask_bits, 40);
+            } else if info.profile_id == VGPU_CHIP_PROFILE_GA106_RTX3060 {
+                assert_eq!(probe.pci_device, 0x2504);
+                assert_eq!(boot0_10b, 0x176);
+                assert_eq!(boot42_10b, 0x176);
                 assert_eq!(info.gpu_va_bits, 49);
                 assert_eq!(info.gpfifo_va_bits, 40);
                 assert_eq!(info.dma_mask_bits, 40);

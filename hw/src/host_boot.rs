@@ -48,7 +48,8 @@ use crate::ga102::{
     RISCV_BROM_CURR_UCODE_ID_OFF, RISCV_BROM_ENGIDMASK_OFF, RISCV_BROM_MOD_SEL_OFF,
     RISCV_BROM_MOD_SEL_RSA3K, RISCV_BROM_PARAADDR0_OFF, RISCV_CPUCTL_ACTIVE_STAT, SEC2_FALCON_BASE,
     SEC2_RISCV_BASE, WPR2_ADDR_VAL_MASK, WPR2_ADDR_VAL_SHIFT, WprLayout, decode_hsfw_fuse_version,
-    gsp_ucode_fuse_reg, is_ga102_boot0, is_pri_error, sec2_ucode_fuse_reg, select_fuse_sig_idx,
+    gsp_ucode_fuse_reg, is_ga102_boot0, is_ga106_boot0, is_pri_error, sec2_ucode_fuse_reg,
+    select_fuse_sig_idx,
 };
 use crate::fw::HSFW_FLCN_DMEM_VA_INVALID;
 use crate::gb202::{
@@ -327,6 +328,24 @@ impl HostBootFsm {
         match self.profile {
             SupportedProfile::Ga102Rtx3090 => {
                 if !is_ga102_boot0(boot0) {
+                    self.state = HostBootState::Faulted;
+                    return Err(HwError::UnsupportedHardware);
+                }
+
+                let wpr2_hi = read_mmio_checked(mmio, REG_WPR2_ADDR_HI)?;
+                if (wpr2_hi.wrapping_shr(WPR2_ADDR_VAL_SHIFT) & WPR2_ADDR_VAL_MASK) != 0 {
+                    self.state = HostBootState::Faulted;
+                    return Err(HwError::DirtyBoard);
+                }
+
+                let riscv_ctl = read_mmio_checked(mmio, REG_GSP_RISCV_CPUCTL)?;
+                if (riscv_ctl & RISCV_CPUCTL_ACTIVE_STAT) != 0 {
+                    self.state = HostBootState::Faulted;
+                    return Err(HwError::DirtyBoard);
+                }
+            }
+            SupportedProfile::Ga106Rtx3060 => {
+                if !is_ga106_boot0(boot0) {
                     self.state = HostBootState::Faulted;
                     return Err(HwError::UnsupportedHardware);
                 }
@@ -665,7 +684,9 @@ impl HostBootFsm {
         registry_payload: &[u8],
     ) -> Result<(), HwError> {
         let valid_state = match self.profile {
-            SupportedProfile::Ga102Rtx3090 => self.state == HostBootState::FwsecFrtsDone,
+            SupportedProfile::Ga102Rtx3090 | SupportedProfile::Ga106Rtx3060 => {
+                self.state == HostBootState::FwsecFrtsDone
+            }
             SupportedProfile::Gb202Rtx5090 => self.state == HostBootState::BoardClean,
         };
         if !valid_state {
@@ -675,7 +696,7 @@ impl HostBootFsm {
         // Seed timer: GA102 writes PTIMER (0x9410/0x9400) if PLM bit 4 set;
         // GB202 programs SCI_SYS_TIMER_OFFSET (0x118df8/0x118df4).
         match self.profile {
-            SupportedProfile::Ga102Rtx3090 => {
+            SupportedProfile::Ga102Rtx3090 | SupportedProfile::Ga106Rtx3060 => {
                 let ptimer_plm = read_mmio_checked(mmio, REG_PTIMER_PLM)?;
                 if (ptimer_plm & PTIMER_PLM_WRITE_BIT) != 0 {
                     let (lo, hi) = split_u64_le(clock.wall_time_ns());

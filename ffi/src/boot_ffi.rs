@@ -1042,7 +1042,9 @@ pub unsafe extern "C" fn vgpu_fw_parse_elf_profile(
         return VGPU_ERR_INVAL;
     }
     let sig_name: &[u8] = match profile_from_id(profile_id) {
-        Some(SupportedProfile::Ga102Rtx3090) => b".fwsignature_ga10x",
+        Some(SupportedProfile::Ga102Rtx3090 | SupportedProfile::Ga106Rtx3060) => {
+            b".fwsignature_ga10x"
+        }
         Some(SupportedProfile::Gb202Rtx5090) => GB202_GSP_SIG_SECTION.as_bytes(),
         None => return VGPU_ERR_UNSUPPORTED,
     };
