@@ -1,0 +1,20 @@
+# open-iov-lab-rs (vgpu_rs.ko) configuration for vgpu-rs-start.
+#
+# Copy this file to /etc/vgpu-rs.conf and edit the values.  It is read by
+# /usr/local/sbin/vgpu-rs-start (the vgpu-rs systemd unit).
+
+# BDF is the domain:bus:dev.fn of the NVIDIA GPU function (function 0) to
+# virtualize, e.g. 0000:81:00.0.  It must be the GPU function, not the audio
+# function (function 1).  The GPU must be unbound (or bound to vfio-pci) before
+# vgpu_rs claims it; the preflight step in vgpu-rs-start verifies this and
+# aborts otherwise.
+BDF=0000:XX:00.0
+
+# PROFILES is a comma-separated list of mdev VRAM slice sizes, each written as a
+# decimal integer followed by a 'g' (GiB) or 'm' (MiB) unit suffix, e.g.
+# "7680m,2g" or "7g,3g,2g,1g".  The module rejects any entry that is < 1 GiB,
+# not a multiple of 2 MiB, duplicated, or larger than the usable GPU heap, and
+# refuses to load.  Leave empty (or unset) to use the built-in 1g/2g/4g/8g set.
+# These sizes must match the mdev= parameter names used in the VM config
+# (Proxmox exposes each as mdev=pci-<size>).
+PROFILES=7680m,2g

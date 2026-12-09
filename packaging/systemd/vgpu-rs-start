@@ -1,0 +1,173 @@
+#!/usr/bin/env bash
+#
+# vgpu-rs-start - Load vgpu_rs.ko on a Proxmox VE host.
+#
+# Installed to /usr/local/sbin/vgpu-rs-start and invoked by the vgpu-rs systemd
+# unit.  It reads the operator configuration from /etc/vgpu-rs.conf:
+#
+#   BDF=0000:XX:00.0             NVIDIA GPU function 0 to virtualize
+#   PROFILES=7680m,2g            optional comma-separated mdev slice sizes
+#                                (leave empty for the built-in 1g/2g/4g/8g set)
+#
+# Sequence:
+#   1. run `vgpu-rs-ctl preflight $BDF` (read-only sanity check) and abort on
+#      any failure - nothing is changed if the GPU is not ready;
+#   2. issue a PCI function-level reset through sysfs and wait 2 s;
+#   3. modprobe vgpu_rs bdf=$BDF hazard_ack=1 boot_gsp=1 [profiles=$PROFILES];
+#   4. wait up to 60 s for each requested mdev type dir to appear under
+#      /sys/bus/pci/devices/$BDF/mdev_supported_types/;
+#   5. on any failure exit nonzero (leaving the module state as-is, no retry).
+#
+# All output is sent to the journal (systemd-cat if available, logger otherwise).
+
+set -euo pipefail
+
+CONF="/etc/vgpu-rs.conf"
+CTL="/usr/local/sbin/vgpu-rs-ctl"
+TAG="vgpu-rs"
+SYSFS="/sys/bus/pci/devices"
+MDEV_TYPES="mdev_supported_types"
+WAIT_SECS=60
+
+log() {
+    local prio="${1:-info}" msg="${2:-}"
+    if command -v systemd-cat >/dev/null 2>&1; then
+        printf '%s\n' "${msg}" | systemd-cat -t "${TAG}" -p "${prio}"
+    elif command -v logger >/dev/null 2>&1; then
+        logger -t "${TAG}" -p "${prio}" "${msg}"
+    else
+        printf '[%s] %s\n' "${TAG}" "${msg}"
+    fi
+}
+info() { log info "$*"; }
+warn() { log warning "$*"; }
+die()  { log err "$*"; printf '[%s] %s\n' "${TAG}" "$*" >&2; exit 1; }
+
+# Map a user-supplied profile token (e.g. "7680m" or "2g") to the mdev type
+# suffix the kernel actually registers.  The mdev core exposes custom types as
+# "pci-<suffix>", so this mirrors vgpu_mdev_make_custom_names(): a whole number
+# of GiB becomes "Ng", otherwise the raw MiB count becomes "Nm".
+#
+# The result is written to the global NORM_SUFFIX (not stdout) so that die() -
+# which exits 1 exactly where it is called - propagates out of normalize_profile
+# and aborts the script.  If it printed to stdout, the caller would have to wrap
+# it in $(...), and that command-substitution subshell would swallow the die()
+# and leave a bogus empty suffix behind.
+normalize_profile() {
+    local tok="$1" num unit mib
+    NORM_SUFFIX=""
+    if [[ ! "${tok}" =~ ^([0-9]+)([gGmM])$ ]]; then
+        die "invalid PROFILES entry '${tok}' (expected <N>g or <N>m)"
+    fi
+    num="${BASH_REMATCH[1]}"
+    unit="${BASH_REMATCH[2]}"
+    if [[ "${unit}" == "g" || "${unit}" == "G" ]]; then
+        mib=$((num * 1024))
+    else
+        mib=$((num))
+    fi
+    if (( mib % 1024 == 0 )); then
+        NORM_SUFFIX="$((mib / 1024))g"
+    else
+        NORM_SUFFIX="${mib}m"
+    fi
+}
+
+# Populate the global TARGETS array with the mdev type directories to wait on.
+# Called directly from the main shell body (never in a subshell) so die() can
+# abort the whole script; the result is a bash array, which is not shareable
+# across a command/process substitution anyway.
+build_targets() {
+    local types_base="${SYSFS}/${BDF}/${MDEV_TYPES}"
+    TARGETS=()
+
+    if [[ -n "${PROFILES:-}" ]]; then
+        local IFS=',' pieces p
+        IFS=',' read -r -a pieces <<< "${PROFILES}"
+        for p in "${pieces[@]}"; do
+            p="$(printf '%s' "${p}" | tr -d ' ')"
+            [[ -n "${p}" ]] || continue
+            normalize_profile "${p}"
+            TARGETS+=("${types_base}/pci-${NORM_SUFFIX}")
+        done
+    else
+        local s
+        for s in 1g 2g 4g 8g; do
+            TARGETS+=("${types_base}/pci-${s}")
+        done
+    fi
+}
+
+[[ -f "${CONF}" ]] || die "${CONF} not found; install packaging/etc/vgpu-rs.conf"
+set -a
+. "${CONF}"
+set +a
+
+: "${BDF:?BDF is not set in ${CONF}}"
+info "Config: BDF=${BDF} PROFILES=${PROFILES:-<built-in 1g/2g/4g/8g>}"
+
+# --- 0. Validate PROFILES (before touching the device) --------------------
+# An invalid profile token (or an empty set) aborts here, BEFORE preflight /
+# FLR / modprobe have a chance to touch the GPU.  build_targets validates each
+# profile (normalizing the kernel's custom naming) and populates TARGETS; the
+# wait loop below reuses the targets array built here.
+build_targets
+targets=("${TARGETS[@]}")
+if [[ "${#targets[@]}" -eq 0 ]]; then
+    die "no mdev types to wait for"
+fi
+info "mdev types to wait for: ${targets[*]}"
+
+# --- 1. Preflight ---------------------------------------------------------
+if [[ ! -x "${CTL}" ]]; then
+    die "${CTL} not found/executable; install scripts/vgpu-rs-ctl.sh there"
+fi
+info "Running preflight for ${BDF}..."
+"${CTL}" preflight "${BDF}" || die "preflight failed for ${BDF}; GPU/driver/IOMMU/firmware not ready"
+
+# --- 2. PCI function-level reset -----------------------------------------
+local_reset="${SYSFS}/${BDF}/reset"
+if [[ -w "${local_reset}" ]]; then
+    info "Issuing PCI function reset on ${BDF}..."
+    echo 1 > "${local_reset}"
+    sleep 2
+else
+    warn "${local_reset} not writable; proceeding without explicit sysfs reset"
+fi
+
+# --- 3. Load the module ---------------------------------------------------
+modprobe_args=(bdf="${BDF}" hazard_ack=1 boot_gsp=1)
+if [[ -n "${PROFILES:-}" ]]; then
+    modprobe_args+=("profiles=${PROFILES}")
+    info "modprobe vgpu_rs bdf=${BDF} hazard_ack=1 boot_gsp=1 profiles=${PROFILES}"
+else
+    info "modprobe vgpu_rs bdf=${BDF} hazard_ack=1 boot_gsp=1"
+fi
+modprobe vgpu_rs "${modprobe_args[@]}" || die "modprobe vgpu_rs failed (see dmesg)"
+
+# --- 4. Wait for the mdev type directories -------------------------------
+# targets was built and validated in step 0; nothing here re-touches the device.
+start_ts="$(date +%s)"
+while true; do
+    ok=1
+    for t in "${targets[@]}"; do
+        if [[ ! -d "${t}" ]]; then
+            ok=0
+            break
+        fi
+    done
+    [[ "${ok}" -eq 1 ]] && break
+    if (( $(date +%s) - start_ts >= WAIT_SECS )); then
+        die "mdev type dirs did not appear within ${WAIT_SECS}s: ${targets[*]}"
+    fi
+    sleep 1
+done
+
+info "vgpu_rs loaded; mdev type dirs present:"
+for t in "${targets[@]}"; do
+    if [[ -d "${t}" ]]; then
+        avail="$(cat "${t}/available_instances" 2>/dev/null || echo '?')"
+        info "  $t (available=${avail})"
+    fi
+done
+info "vgpu-rs-start complete."

@@ -1,0 +1,28 @@
+# vgpu-rs.service - Load open-iov-lab-rs vGPU (vgpu_rs.ko) on boot.
+#
+# A one-shot unit that runs vgpu-rs-start, which preflights the target GPU,
+# issues a PCI function-level reset, then modprobes vgpu_rs with the BDF /
+# profiles from /etc/vgpu-rs.conf.  RemainAfterExit keeps the unit "active"
+# so ExecStop (rmmod) runs on shutdown.  It runs after the kernel has loaded
+# built-in modules and before Proxmox's pve-guests.service boots guests that
+# depend on the vGPU.
+#
+# Skip it by appending vgpu_rs.skip to the kernel command line (e.g. in
+# /etc/kernel/cmdline or /etc/default/grub GRUB_CMDLINE_LINUX).
+
+[Unit]
+Description=open-iov-lab-rs vGPU (vgpu_rs.ko) loader
+Documentation=file:///usr/share/doc/vgpu-rs/README.md
+After=systemd-modules-load.service
+Before=pve-guests.service
+ConditionKernelCommandLine=!vgpu_rs.skip
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/vgpu-rs-start
+ExecStop=/usr/sbin/rmmod vgpu_rs
+TimeoutStartSec=180
+
+[Install]
+WantedBy=multi-user.target

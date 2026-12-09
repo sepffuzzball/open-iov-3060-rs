@@ -231,6 +231,17 @@ modules: rust-obj
 	rm -f vgpu_rs_kmod.o $(MDEV_OBJS) vgpu_rs_ce_shadow.o vgpu_rs_fault_hooks.o vgpu_rs.o vgpu_rs.ko
 	$(MAKE) -C $(KDIR) M=$(CURDIR) modules
 
+# Build only the thin C shim, linking the prebuilt vgpu_rs_rust.o_shipped that
+# must already exist.  No Rust toolchain is required - this is the target the
+# packaging/DKMS flow uses to rebuild vgpu_rs.ko on a host that only has kernel
+# headers + gcc + dkms (and no cargo/nightly).
+modules-shipped:
+	@test -f vgpu_rs_rust.o_shipped || { \
+		echo "ERROR: vgpu_rs_rust.o_shipped missing; run 'make rust-obj' first" >&2; exit 1; }
+	rm -f vgpu_rs_rust.o .vgpu_rs_rust.o.cmd vgpu_rs_kmod.o $(MDEV_OBJS) \
+		vgpu_rs_ce_shadow.o vgpu_rs_fault_hooks.o vgpu_rs.o vgpu_rs.ko
+	$(MAKE) -C $(KDIR) M=$(CURDIR) modules
+
 fault-test-modules: rust-obj
 	rm -f vgpu_rs_kmod.o $(MDEV_OBJS) vgpu_rs_ce_shadow.o vgpu_rs_fault_hooks.o vgpu_rs_fault_test.o vgpu_rs_fault_test.ko
 	$(MAKE) -C $(KDIR) M=$(CURDIR) VGPU_FAULT_TEST=1 modules
@@ -264,4 +275,4 @@ clean:
 	$(MAKE) -C $(KDIR) M=$(CURDIR) clean
 	rm -f vgpu_rs_rust.o_shipped vgpu_rs_rust.check.o .vgpu_rs_rust.o.cmd vgpu_rs_fault_test.ko
 
-.PHONY: rust-obj rust-obj-check rust-obj-check-negatives modules fault-test-modules elf-audit clean
+.PHONY: rust-obj rust-obj-check rust-obj-check-negatives modules modules-shipped fault-test-modules elf-audit clean
