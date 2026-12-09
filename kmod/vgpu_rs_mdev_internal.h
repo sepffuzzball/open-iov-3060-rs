@@ -103,6 +103,11 @@
 #define GSPRM_MSGQ_VERSION         0u
 #define GSPRM_MSGQ_FLAGS_SWAP_RX   1u
 #define GSPRM_RECORD_PAYLOAD_OFF   0x50u
+/* Queue element seqNum (GspMsgQueueSendCommand, message_queue_cpu.c:470): the
+ * transport sequence the guest assigns to a whole record.  It is the only
+ * per-record sequence that is reliably contiguous across a split, unlike the
+ * VRPC header `sequence` field which only `_rpcSendMessage_VGPUGSP` writes. */
+#define GSPRM_ELEM_SEQ_OFF         0x24u
 
 #define RPC_FN_SET_GUEST_SYS_INFO  1u
 #define RPC_FN_ALLOC_MEMORY        4u
@@ -318,10 +323,21 @@ struct vgpu_rs_mdev {
 	u8 *rpc_frame_buf;
 	u32 split_fn;
 	u32 split_seq;
-	size_t split_rem;
-	size_t split_first_len;
-	size_t split_exp_rem;
+	u32 split_qseq;      /* lead queue-element seqNum (GSPRM_ELEM_SEQ_OFF) */
+	u32 split_obs_qseq;  /* last observed continuation seqNum for abort logs */
+	size_t split_filled; /* bytes reassembled for the current transaction */
 	u8 split_hdr[32];
+	/* Denied >64K split RPC echo: reassemble the guest's full request payload
+	 * so we can reply with a correctly framed LARGE response.  Lazy kvmalloc,
+	 * freed at mdev release.  `split_filled` counts the bytes actually written
+	 * for the current transaction; a split completes only when split_filled ==
+	 * split_total (any short/excess continuation is malformed). */
+	u8 *split_buf;
+	size_t split_cap;
+	size_t split_total;
+	u32 split_cont;
+	u32 split_cmd;
+	bool split_overflow;
 
 	/* Per-mdev channel & SET_PAGE_DIR lock (protects chans[] and set_pd3[] across RPC + VFIO) */
 	struct mutex chan_lock;
@@ -641,6 +657,10 @@ struct vgpu_singleton_slot {
 /* -------------------------------------------------------------------------
  * Cross-TU shared state & prototypes
  * ------------------------------------------------------------------------- */
+
+/* Defined in mdev_rpc.c */
+void vgpu_split_state_reset(struct vgpu_rs_mdev *m);
+void vgpu_split_release(struct vgpu_rs_mdev *m);
 
 /* Defined in mdev_vfio.c */
 void mdev_inject_irq(struct vgpu_rs_mdev *m, u32 vector);

@@ -865,6 +865,7 @@ static void vgpu_vfio_release(struct vfio_device *vdev)
 	kvfree(m->rpc_tx_host_buf);
 	kvfree(m->rpc_rsp_buf);
 	kvfree(m->rpc_frame_buf);
+	vgpu_split_release(m);
 	kfree(m->q_ptes);
 }
 
@@ -916,7 +917,7 @@ static int vgpu_vfio_open(struct vfio_device *vdev)
 		WRITE_ONCE(m->queue_linked, false);
 		m->emul_golden_hc = 0;
 		m->emul_golden_ho = 0;
-		m->split_rem = 0;
+		vgpu_split_state_reset(m);
 		m->xp_cya1_init = false;
 		atomic_set(&m->doorbell_seen, 0);
 		spin_lock_irqsave(&m->bar_root_lock, flags);
