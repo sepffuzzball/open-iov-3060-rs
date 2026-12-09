@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
-# Operator CLI for open-iov-lab-rs (GA102 RTX 3090 & GB202 RTX 5090 VFIO-mdev vGPU).
+# Operator CLI for open-iov-lab-rs (GA102 RTX 3090, GA106 RTX 3060 & GB202 RTX 5090 VFIO-mdev vGPU).
 #
 # Subcommands:
 #   build [--rust-only|--kmod-only]   Build vgpu_rs_rust.o_shipped and vgpu_rs.ko
-#   load <bdf> [--unbind]             Reset PCI GPU, load vgpu_rs.ko, verify mdev types
+#   preflight <bdf>                   Read-only sanity check of GPU, driver, IOMMU, VFIO, firmware
+#   load <bdf> [--unbind]             Preflight, reset PCI GPU, load vgpu_rs.ko, verify mdev types
 #   create <bdf> <1g|2g|4g|8g> [uuid] Create an mdev instance and show Verus FbHeap slice
 #   remove <uuid>                     Remove an mdev cleanly (triggers physical VRAM scrub)
 #   status [bdf]                      Show module state, mdev inventory, and dmesg warnings
@@ -31,6 +32,9 @@ REQUIRED_FW_GB202=(
     "nvidia/gb202/gsp/fmc-570.144.bin"
 )
 
+# PCI device allowlist: 0x2204 = GA102, 0x2b85 = GB202, 0x2504 = GA106 (LHR).
+readonly -a SUPPORTED_GA_DEVICES=(0x2204 0x2b85 0x2504)
+
 info() {
     printf '[vgpu-rs-ctl] %s\n' "$*"
 }
@@ -53,10 +57,18 @@ Commands:
       Build vgpu_rs_rust.o_shipped and/or vgpu_rs.ko.
       Respects KDIR if set in the environment.
 
+  preflight <bdf>
+      Read-only preflight check (no device, driver or sysfs state is
+      changed): verifies an NVIDIA GA102/GA106/GB202 GPU at function 0,
+      driver binding, SR-IOV state, IOMMU group isolation, VFIO group
+      users, reset method / upstream bridge, and GSP firmware files.
+      Exits 0 only when every check passes.
+
   load <bdf> [--unbind]
-      Verify GPU driver binding (vfio-pci or unbound; pass --unbind to release
-      another driver), perform PCI function reset, load vgpu_rs.ko with
-      hazard_ack=1 boot_gsp=1, and verify mdev_supported_types appear.
+      Run preflight first and abort on any failure. Then verify GPU driver
+      binding (vfio-pci or unbound; pass --unbind to release vfio-pci),
+      perform PCI function reset, load vgpu_rs.ko with hazard_ack=1
+      boot_gsp=1, and verify mdev_supported_types appear.
 
   create <bdf> <1g|2g|4g|8g> [uuid]
       Create a pci-1g, pci-2g, pci-4g, or pci-8g mdev instance. Generates a UUID
@@ -161,8 +173,13 @@ check_firmware_files() {
     elif [[ "${vendor}" == "0x10de" && "${device}" == "0x2204" ]]; then
         chip="GA102"
         fw_list=("${REQUIRED_FW_GA102[@]}")
+    elif [[ "${vendor}" == "0x10de" && "${device}" == "0x2504" ]]; then
+        chip="GA106"
+        # GA106 shares the GA102 HAL and the identical 570.144 blobs
+        # (linux-firmware ga106/gsp -> ga102/gsp), so the GA102 list applies.
+        fw_list=("${REQUIRED_FW_GA102[@]}")
     elif [[ -n "${vendor}" && -n "${device}" ]]; then
-        die "Unsupported PCI device ${bdf} (${vendor}:${device}); expected GA102 (0x10de:0x2204) or GB202 (0x10de:0x2b85)."
+        die "Unsupported PCI device ${bdf} (${vendor}:${device}); expected GA102 (0x10de:0x2204), GA106 (0x10de:0x2504) or GB202 (0x10de:0x2b85)."
     fi
 
     local missing=()
@@ -175,6 +192,353 @@ check_firmware_files() {
     if [[ "${#missing[@]}" -gt 0 ]]; then
         die "Missing ${chip} 570.144 GSP firmware file(s): ${missing[*]}"
     fi
+}
+
+# Same chip detection as check_firmware_files but reports a PASS/FAIL result
+# instead of dying, so preflight can collect every failure.
+check_firmware_files_report() {
+    local bdf="$1"
+    local pci_dev="/sys/bus/pci/devices/${bdf}"
+    local vendor="" device="" chip="GA102"
+    local fw_list=("${REQUIRED_FW_GA102[@]}")
+    if [[ -r "${pci_dev}/vendor" && -r "${pci_dev}/device" ]]; then
+        vendor="$(to_lower "$(tr -d '\n\r ' < "${pci_dev}/vendor")")"
+        device="$(to_lower "$(tr -d '\n\r ' < "${pci_dev}/device")")"
+    fi
+    if [[ "${vendor}" == "0x10de" && "${device}" == "0x2b85" ]]; then
+        chip="GB202"
+        fw_list=("${REQUIRED_FW_GB202[@]}")
+    elif [[ "${vendor}" == "0x10de" && "${device}" == "0x2204" ]]; then
+        chip="GA102"
+        fw_list=("${REQUIRED_FW_GA102[@]}")
+    elif [[ "${vendor}" == "0x10de" && "${device}" == "0x2504" ]]; then
+        chip="GA106"
+        fw_list=("${REQUIRED_FW_GA102[@]}")
+    fi
+
+    local missing=()
+    local fw
+    for fw in "${fw_list[@]}"; do
+        if [[ ! -f "/lib/firmware/${fw}" && ! -f "/lib/firmware/${fw}.zst" && ! -f "/lib/firmware/${fw}.xz" ]]; then
+            missing+=("${fw}")
+        fi
+    done
+    if [[ "${#missing[@]}" -gt 0 ]]; then
+        preflight_result 1 "FW" "missing ${chip} 570.144 firmware file(s): ${missing[*]}"
+        return 1
+    fi
+    preflight_result 0 "FW" "all ${#fw_list[@]} ${chip} 570.144 GSP firmware file(s) present under /lib/firmware"
+}
+
+preflight_result() {
+    local status="$1"
+    local tag="$2"
+    local msg="$3"
+    if [[ "${status}" -eq 0 ]]; then
+        printf '[vgpu-rs-ctl] PASS  [%s] %s\n' "${tag}" "${msg}"
+    else
+        printf '[vgpu-rs-ctl] FAIL  [%s] %s\n' "${tag}" "${msg}" >&2
+    fi
+}
+
+preflight_warn() {
+    printf '[vgpu-rs-ctl] WARN  [%s] %s\n' "$1" "${2}" >&2
+}
+
+preflight_info() {
+    printf '[vgpu-rs-ctl] INFO  [%s] %s\n' "$1" "${2}"
+}
+
+pf_read_attr() {
+    # Read one sysfs attribute, stripped of trailing whitespace; empty on error.
+    local path="$1"
+    [[ -r "${path}" ]] || return 1
+    tr -d '\n\r' < "${path}" 2>/dev/null
+}
+
+pf_get_driver() {
+    # Echo the driver bound to $1 (a sysfs device path), or nothing if unbound.
+    local dev="$1"
+    [[ -L "${dev}/driver" ]] || return 1
+    basename "$(readlink -f "${dev}/driver")" 2>/dev/null
+}
+
+pf_scan_fds() {
+    # Echo "0" when a process fd resolves to $1, "1" otherwise; bumps the
+    # caller-scoped variable unreadable_fd_dirs (initialised to 0 by the
+    # caller) for each unreadable /proc/<pid>/fd directory. PIDs that vanish
+    # mid-scan are skipped silently; only a live PID (/proc/<pid> still
+    # exists) with an unreadable fd dir counts towards unreadable_fd_dirs.
+    local want_target="$1"
+    local pid fd_link fd_target
+    for pid in /proc/[0-9]*; do
+        if [[ ! -d "${pid}" ]]; then
+            continue # PID exited during the scan; not a visibility problem
+        fi
+        if [[ ! -r "${pid}/fd" ]]; then
+            unreadable_fd_dirs=$((unreadable_fd_dirs + 1))
+            continue
+        fi
+        for fd_link in "${pid}/fd"/*; do
+            [[ -L "${fd_link}" ]] || continue
+            fd_target="$(readlink "${fd_link}" 2>/dev/null)" || continue
+            if [[ "${fd_target}" == "${want_target}" ]]; then
+                printf '0\n'
+                return 0
+            fi
+        done
+    done 2>/dev/null
+    printf '1\n'
+    return 1
+}
+
+pf_bdf_in_cmdline() {
+    # Return 0 if a running VM process (qemu*/kvm) cmdline references the
+    # device of $1 (full BDF, short form without domain, or any sibling
+    # function sharing the bus:dev prefix), else 1. The caller's own
+    # $$/$BASHPID/$PPID are skipped defensively so the script never
+    # matches itself.
+    local bdf="$1"
+    local bus_dev="${bdf%%.*}"        # e.g. 0000:90:00
+    local short_bus_dev="${bus_dev#*:}" # e.g. 90:00
+    local short_bdf="${bdf#*:}"       # e.g. 90:00.0
+    local pid comm cmd
+    local self_pid="${BASHPID}"
+    local parent_pid="${PPID}"
+    for pid in /proc/[0-9]*; do
+        pid="${pid#/proc/}"
+        [[ "${pid}" != "${self_pid}" && "${pid}" != "$$" && "${pid}" != "${parent_pid}" ]] || continue
+        [[ -r "/proc/${pid}/comm" ]] || continue
+        comm="$(cat "/proc/${pid}/comm" 2>/dev/null)" || continue
+        case "${comm}" in
+            qemu*|kvm) ;;
+            *) continue ;;
+        esac
+        [[ -r "/proc/${pid}/cmdline" ]] || continue
+        cmd="$(tr "\0" " " < "/proc/${pid}/cmdline" 2>/dev/null)" || continue
+        if [[ "${cmd}" == *"${bdf}"* ||
+              "${cmd}" == *"${short_bdf}"* ||
+              "${cmd}" == *"${bus_dev}."* ||
+              "${cmd}" == *"${short_bus_dev}."* ]]; then
+            return 0
+        fi
+    done 2>/dev/null
+    return 1
+}
+
+cmd_preflight() {
+    [[ "${EUID}" -eq 0 ]] || {
+        preflight_result 1 "ROOT" "run as root: needed to inspect /proc/*/fd"
+        die "Preflight must run as root (try sudo)."
+    }
+
+    [[ $# -eq 1 ]] || die "Usage: vgpu-rs-ctl.sh preflight <bdf>"
+
+    local bdf
+    bdf="$(normalize_bdf "$1")"
+    local pci_dev="/sys/bus/pci/devices/${bdf}"
+    local bus_dev="${bdf%%.*}"   # "0000:81:00" -- used to group sibling functions
+    local failures=0
+
+    info "Preflight check for ${bdf} (read-only; no device or driver state is changed)."
+
+    # --- Check 1: device existence and function number -----------------------
+    local func
+    func="${bdf##*.}"
+    if [[ -d "${pci_dev}" && "${func}" == "0" ]]; then
+        preflight_result 0 "BDF" "${pci_dev} exists, function 0"
+    elif [[ ! -d "${pci_dev}" ]]; then
+        preflight_result 1 "BDF" "device ${pci_dev} does not exist"
+        failures=$((failures + 1))
+        [[ "${failures}" -lt 4 ]] || true # keep going; later checks need the device
+        die "Preflight failed: ${pci_dev} does not exist."
+    else
+        preflight_result 1 "BDF" "function number is ${func}; expected .0 (run against the GPU function, not audio/etc)"
+        failures=$((failures + 1))
+    fi
+
+    # --- Check 2: vendor / device / class / chip family ----------------------
+    local vendor device class subsystem_vendor subsystem_device family
+    vendor="$(pf_read_attr "${pci_dev}/vendor" || true)"
+    device="$(pf_read_attr "${pci_dev}/device" || true)"
+    class="$(pf_read_attr "${pci_dev}/class" || true)"
+    subsystem_vendor="$(pf_read_attr "${pci_dev}/subsystem_vendor" || true)"
+    subsystem_device="$(pf_read_attr "${pci_dev}/subsystem_device" || true)"
+    family="unknown"
+    case "${device}" in
+        0x2204)            family="GA102" ;;
+        0x2504)            family="GA106" ;;
+        0x2b85)            family="GB202" ;;
+    esac
+    if [[ "${vendor}" != "0x10de" ]]; then
+        preflight_result 1 "PCI-ID" "vendor=${vendor:-<unreadable>} device=${device:-?} class=${class:-?}; expected NVIDIA vendor 0x10de. Is ${bdf} really the GPU?"
+        failures=$((failures + 1))
+    else
+        local dev_ok=0
+        local want
+        for want in "${SUPPORTED_GA_DEVICES[@]}"; do
+            [[ "${device}" == "${want}" ]] && dev_ok=1
+        done
+        if [[ "${dev_ok}" -eq 1 ]]; then
+            preflight_result 0 "PCI-ID" "NVIDIA ${family} (vendor=${vendor} device=${device} subsystem=${subsystem_vendor}:${subsystem_device}) class=${class}"
+        else
+            preflight_result 1 "PCI-ID" "NVIDIA device ${device:-?} is not in the supported set (${SUPPORTED_GA_DEVICES[*]}: 0x2204=GA102, 0x2b85=GB202, 0x2504=GA106 LHR); subsystem=${subsystem_vendor}:${subsystem_device}"
+            failures=$((failures + 1))
+        fi
+        if [[ "${class:-}" != 0x0300* ]]; then
+            preflight_warn "PCI-ID" "class ${class:-<unreadable>} does not start with 0x0300 (VGA compatible controller)"
+        fi
+    fi
+
+    # --- Check 3: current driver binding ------------------------------------
+    local drv
+    drv="$(pf_get_driver "${pci_dev}" || true)"
+    case "${drv}" in
+        "")
+            preflight_result 0 "DRIVER" "no driver bound (ready for vgpu_rs takeover)"
+            ;;
+        vfio-pci)
+            preflight_result 0 "DRIVER" "bound to vfio-pci (safe for vgpu_rs takeover)"
+            ;;
+        nvidia|nouveau|nova_core)
+            preflight_result 1 "DRIVER" "bound to '${drv}'; the NVIDIA/nouveau stack must be stopped (e.g. stop the userspace daemon, rmmod the module) and the device left unbound or bound to vfio-pci before 'load'"
+            failures=$((failures + 1))
+            ;;
+        *)
+            preflight_result 1 "DRIVER" "bound to unexpected driver '${drv}'; unbind it before loading vgpu_rs"
+            failures=$((failures + 1))
+            ;;
+    esac
+
+    # --- Check 4: SR-IOV virtual functions -----------------------------------
+    local numvfs sriov_path="${pci_dev}/sriov_numvfs"
+    if [[ ! -e "${sriov_path}" ]]; then
+        preflight_result 0 "SR-IOV" "no SR-IOV capability (sriov_numvfs absent)"
+    else
+        numvfs="$(pf_read_attr "${sriov_path}" || true)"
+        if [[ -z "${numvfs}" || ! "${numvfs}" =~ ^[0-9]+$ ]]; then
+            preflight_result 1 "SR-IOV" "sriov_numvfs unreadable or non-numeric ('${numvfs:-<empty>}'); cannot verify SR-IOV state"
+            failures=$((failures + 1))
+        elif [[ "${numvfs}" -gt 0 ]]; then
+            preflight_result 1 "SR-IOV" "${numvfs} VFs active; disable SR-IOV stack first"
+            failures=$((failures + 1))
+        else
+            preflight_result 0 "SR-IOV" "SR-IOV present, 0 VFs enabled"
+        fi
+    fi
+
+    # --- Check 5: IOMMU group membership -------------------------------------
+    local iommu_link iommu_group
+    iommu_link="${pci_dev}/iommu_group"
+    if [[ ! -e "${iommu_link}" ]]; then
+        preflight_result 1 "IOMMU" "no iommu_group for ${bdf} (IOMMU must be on for vfio-mdev; check intel_iommu=on / iommu=pt)"
+        failures=$((failures + 1))
+    else
+        iommu_group="$(basename "$(readlink -f "${iommu_link}")")"
+        local members=()
+        local entry entry_bdf entry_drv
+        for entry in "${iommu_link}/devices"/*; do
+            [[ -e "${entry}" ]] || continue
+            entry_bdf="$(basename "${entry}")"
+            entry_drv="$(pf_get_driver "${entry}" || true)"
+            if [[ -n "${entry_drv}" ]]; then
+                members+=("${entry_bdf}(${entry_drv})")
+            else
+                members+=("${entry_bdf}(unbound)")
+            fi
+        done
+        if [[ "${#members[@]}" -eq 0 ]]; then
+            preflight_result 1 "IOMMU" "iommu_group ${iommu_group} has no readable member list; cannot verify group isolation"
+            failures=$((failures + 1))
+        else
+            preflight_info "IOMMU" "group ${iommu_group} members: ${members[*]}"
+            local lone=1
+            local mname
+            for mname in "${members[@]}"; do
+                [[ "${mname%%(*}" == "${bus_dev}".* ]] || lone=0
+            done
+            if [[ "${lone}" -eq 1 ]]; then
+                preflight_result 0 "IOMMU" "group ${iommu_group} contains only ${bus_dev}.* functions"
+            else
+                preflight_result 1 "IOMMU" "group ${iommu_group} contains devices other than ${bus_dev}.*; they must move together (passthrough the whole group or adjust the topology)"
+                failures=$((failures + 1))
+            fi
+            local audio="${bus_dev}.1"
+            if [[ -e "${pci_dev}/../${audio}" || -e "/sys/bus/pci/devices/${audio}" ]]; then
+                local audio_drv
+                audio_drv="$(pf_get_driver "/sys/bus/pci/devices/${audio}" || true)"
+                if [[ -n "${audio_drv}" && "${audio_drv}" != "vfio-pci" ]]; then
+                    preflight_warn "IOMMU" "audio function ${audio} bound to '${audio_drv}' (harmless for the GPU function, but the group listing above shows it)"
+                fi
+            fi
+        fi
+    fi
+
+    # --- Check 6: VFIO users (group node and cdev nodes, plus cmdline) -------
+    # Independent of whether /dev/vfio exists: any process fd resolving to a
+    # VFIO node for this device's group / cdevs means a live VFIO user.
+    # pf_scan_fds bumps the caller-scoped unreadable_fd_dirs counter below.
+    local vfio_group_link="${pci_dev}/iommu_group"
+    local unreadable_fd_dirs=0
+    if [[ -e "${vfio_group_link}" ]]; then
+        local grp_num
+        grp_num="$(basename "$(readlink -f "${vfio_group_link}")")"
+        if pf_scan_fds "/dev/vfio/${grp_num}" >/dev/null; then
+            preflight_result 1 "VFIO" "/dev/vfio/${grp_num} is held open by a running process; close it (e.g. stop the VM / libvirt hook) before takeover"
+            failures=$((failures + 1))
+        else
+            preflight_result 0 "VFIO" "/dev/vfio/${grp_num} has no process holding it open"
+        fi
+        # cdev nodes: /dev/vfio/devices/<name> for this function and any
+        # sibling function sharing the same bus:dev prefix.
+        local vfio_dev_dir vfio_dev_name
+        shopt -s nullglob
+        local vfio_dev_dirs=("${pci_dev}/vfio-dev/"vfio* "/sys/bus/pci/devices/${bus_dev}."*/vfio-dev/vfio*)
+        shopt -u nullglob
+        for vfio_dev_dir in "${vfio_dev_dirs[@]}"; do
+            [[ -d "${vfio_dev_dir}" ]] || continue
+            vfio_dev_name="$(basename "${vfio_dev_dir}")"
+            if pf_scan_fds "/dev/vfio/devices/${vfio_dev_name}" >/dev/null; then
+                preflight_result 1 "VFIO" "/dev/vfio/devices/${vfio_dev_name} is held open by a running process; close it (e.g. stop the VM / libvirt hook) before takeover"
+                failures=$((failures + 1))
+            fi
+        done
+        if [[ "${unreadable_fd_dirs}" -gt 0 ]]; then
+            preflight_result 1 "VFIO" "incomplete visibility: ${unreadable_fd_dirs} unreadable /proc/<pid>/fd director$( [[ "${unreadable_fd_dirs}" -eq 1 ]] && printf y || printf ie )s while scanning for VFIO users"
+            failures=$((failures + 1))
+        fi
+    else
+        preflight_result 1 "IOMMU" "no iommu_group for ${bdf}; cannot determine VFIO group / cdev users"
+        failures=$((failures + 1))
+    fi
+    if pf_bdf_in_cmdline "${bdf}"; then
+        preflight_result 1 "VFIO-CMDLINE" "a running process command line references ${bdf} (e.g. qemu with host=${bdf}); stop it first"
+        failures=$((failures + 1))
+    else
+        preflight_result 0 "VFIO-CMDLINE" "no running process command line references ${bdf}"
+    fi
+
+    # --- Check 7: reset_method and upstream bridge (INFO only) ---------------
+    local reset_method
+    reset_method="$(pf_read_attr "${pci_dev}/reset_method" 2>/dev/null || true)"
+    if [[ -n "${reset_method}" ]]; then
+        preflight_info "RESET" "reset_method=${reset_method}"
+    else
+        preflight_info "RESET" "reset_method attribute absent (default PCI hot reset behaviour)"
+    fi
+    local dev_real upstream
+    dev_real="$(readlink -f "${pci_dev}" 2>/dev/null || printf '%s' "${pci_dev}")"
+    upstream="$(basename "$(dirname "${dev_real}")")"
+    preflight_info "TOPOLOGY" "upstream bridge/port: ${upstream}"
+
+    # --- Check 8: firmware files ---------------------------------------------
+    check_firmware_files_report "${bdf}" || failures=$((failures + 1))
+
+    # --- Summary --------------------------------------------------------------
+    if [[ "${failures}" -gt 0 ]]; then
+        die "Preflight failed: ${failures} check(s) FAILED. Fix the FAIL lines above and re-run."
+    fi
+    info "Preflight OK: all checks passed."
 }
 
 list_mdevs_for_bdf() {
@@ -297,24 +661,34 @@ cmd_load() {
         die "Module ${MOD_NAME} is already loaded. Run 'unload' first."
     fi
 
-    # Validate supported PCI ID and required firmware BEFORE detaching any driver.
-    check_firmware_files "${bdf}"
+    # Run the read-only preflight before any side effect (unbind, reset, insmod).
+    cmd_preflight "${bdf}" || die "Preflight failed; aborting 'load' before touching device state."
 
-    # Check current PCI driver binding before resetting the GPU.
+    # Re-read the driver binding immediately before touching the device: it can
+    # change between preflight and here (e.g. a driver grabbed the device).
+    local drv_now=""
     if [[ -L "${pci_dev}/driver" ]]; then
-        local drv
-        drv="$(basename "$(readlink -f "${pci_dev}/driver")")"
-        if [[ "${drv}" == "vfio-pci" ]]; then
-            info "PCI device ${bdf} is bound to vfio-pci (safe for vgpu_rs takeover)."
-        elif [[ "${do_unbind}" -eq 1 ]]; then
-            warn "Unbinding ${bdf} from driver '${drv}' as requested by --unbind..."
-            echo "${bdf}" > "${pci_dev}/driver/unbind"
-        else
-            die "PCI device ${bdf} is bound to '${drv}' (expected vfio-pci or unbound). Unbind it first or pass --unbind."
-        fi
-    else
-        info "PCI device ${bdf} is unbound (ready for vgpu_rs)."
+        drv_now="$(basename "$(readlink -f "${pci_dev}/driver")")"
     fi
+    case "${drv_now}" in
+        "")
+            info "PCI device ${bdf} is unbound (ready for vgpu_rs)."
+            ;;
+        vfio-pci)
+            if [[ "${do_unbind}" -eq 1 ]]; then
+                warn "Unbinding ${bdf} from driver 'vfio-pci' as requested by --unbind..."
+                echo "${bdf}" > "/sys/bus/pci/drivers/vfio-pci/unbind"
+            else
+                info "PCI device ${bdf} is bound to vfio-pci (safe for vgpu_rs takeover)."
+            fi
+            ;;
+        *)
+            die "PCI device ${bdf} is bound to '${drv_now}' (expected unbound or vfio-pci). Unbind it first; --unbind only releases vfio-pci."
+            ;;
+    esac
+
+    # Validate supported PCI ID and required firmware before detaching any driver.
+    check_firmware_files "${bdf}"
 
     # Ensure VFIO / mdev core modules are available if built as modules.
     modprobe mdev 2>/dev/null || true
@@ -499,7 +873,7 @@ cmd_status() {
             fi
         done
     else
-        printf '(none — vgpu_rs not loaded or BDF not specified)\n'
+        printf '(none - vgpu_rs not loaded or BDF not specified)\n'
     fi
 
     printf '\n=== Active mdevs ===\n'
@@ -636,8 +1010,9 @@ main() {
     shift
 
     case "${cmd}" in
-        build)  cmd_build "$@" ;;
-        load)   cmd_load "$@" ;;
+        build)     cmd_build "$@" ;;
+        preflight) cmd_preflight "$@" ;;
+        load)      cmd_load "$@" ;;
         create) cmd_create "$@" ;;
         remove) cmd_remove "$@" ;;
         status) cmd_status "$@" ;;
