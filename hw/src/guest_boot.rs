@@ -124,6 +124,12 @@ pub const REG_GB202_FBHUB_PCIE_FLUSH_LO: u32 = 0x008a_1d58;
 /// GB202 `NV_PFB_FBHUB0_PCIE_FLUSH_SYSMEM_ADDR_HI` (virtualized zero so host PA is never exposed).
 pub const REG_GB202_FBHUB_PCIE_FLUSH_HI: u32 = 0x008a_1d5c;
 
+/// GA10x `NV_PFB_NISO_FLUSH_SYSMEM_ADDR` (shadowed per-VM so guest writes never
+/// reach the physical GPU and guest reads never leak the host flush-buffer address).
+pub const REG_PFB_NISO_FLUSH_SYSMEM_ADDR: u32 = 0x0010_0c10;
+/// GA10x `NV_PFB_NISO_FLUSH_SYSMEM_ADDR_HI`.
+pub const REG_PFB_NISO_FLUSH_SYSMEM_ADDR_HI: u32 = 0x0010_0c40;
+
 /// Usermode channel doorbell (`0x810090`).
 pub const REG_USERMODE_DOORBELL: u32 = 0x0081_0090;
 
@@ -326,6 +332,13 @@ pub struct GuestBar0Model {
     mmu_invalidate_upper_pdb: u32,
     mmu_invalidate_val: u32,
 
+    // GA10x NV_PFB_NISO_FLUSH_SYSMEM_ADDR / _HI shadow state (per-VM): guest
+    // writes never reach the physical GPU and guest reads never leak the host
+    // flush-buffer address.  Unused (and unmodeled) on GB202, which virtualizes
+    // its own FBHUB0_PCIE_FLUSH_SYSMEM_ADDR to zero.
+    pfb_niso_flush_sysmem_lo: u32,
+    pfb_niso_flush_sysmem_hi: u32,
+
     // Blackwell GB202 virtual FSP EMEM ch0 & Hopper/Blackwell BAR0 state
     fsp_emem_off: Cell<u32>,
     fsp_emem_aincw: bool,
@@ -411,6 +424,9 @@ impl GuestBar0Model {
             mmu_invalidate_pdb: 0,
             mmu_invalidate_upper_pdb: 0,
             mmu_invalidate_val: 0,
+
+            pfb_niso_flush_sysmem_lo: 0,
+            pfb_niso_flush_sysmem_hi: 0,
 
             fsp_emem_off: Cell::new(0),
             fsp_emem_aincw: false,
@@ -522,6 +538,18 @@ impl GuestBar0Model {
         match off {
             REG_PMC_BOOT_0 => Some(self.guest_id.bar0_pmc_boot_0),
             REG_PMC_BOOT_1 | REG_GB202_FBHUB_PCIE_FLUSH_LO | REG_GB202_FBHUB_PCIE_FLUSH_HI => Some(0),
+            // GA10x NV_PFB_NISO_FLUSH_SYSMEM_ADDR / _HI shadow (GB202 programs
+            // its own FBHUB0_PCIE flush regs, so leave these to hardware reads).
+            REG_PFB_NISO_FLUSH_SYSMEM_ADDR
+                if self.guest_id.pci_device != GB202_GUEST_IDENTITY.pci_device =>
+            {
+                Some(self.pfb_niso_flush_sysmem_lo)
+            }
+            REG_PFB_NISO_FLUSH_SYSMEM_ADDR_HI
+                if self.guest_id.pci_device != GB202_GUEST_IDENTITY.pci_device =>
+            {
+                Some(self.pfb_niso_flush_sysmem_hi)
+            }
             REG_PMC_BOOT_42 => Some(self.guest_id.bar0_pmc_boot_42),
             REG_VBIOS_SCRATCH_0E => Some(self.vbios_scratch_0e),
             REG_PBUS_BAR0_WINDOW | REG_GB202_BAR0_WINDOW => Some(self.bar0_window),
@@ -666,6 +694,22 @@ impl GuestBar0Model {
             }
             REG_VF_BAR2_BLOCK_HI => {
                 self.vf_bar2_block_hi = val;
+                GuestTrapAction::None
+            }
+            // GA10x NV_PFB_NISO_FLUSH_SYSMEM_ADDR / _HI shadow: guest writes stay
+            // in the model so a later guest read returns what the guest wrote
+            // (never the host flush-buffer address).  GB202 drops the write (its
+            // own FBHUB0_PCIE flush regs are handled separately).
+            REG_PFB_NISO_FLUSH_SYSMEM_ADDR
+                if self.guest_id.pci_device != GB202_GUEST_IDENTITY.pci_device =>
+            {
+                self.pfb_niso_flush_sysmem_lo = val;
+                GuestTrapAction::None
+            }
+            REG_PFB_NISO_FLUSH_SYSMEM_ADDR_HI
+                if self.guest_id.pci_device != GB202_GUEST_IDENTITY.pci_device =>
+            {
+                self.pfb_niso_flush_sysmem_hi = val;
                 GuestTrapAction::None
             }
             REG_PFSP_EMEMC_0 => {
@@ -1121,5 +1165,66 @@ mod tests {
         );
         let ga102 = GuestBar0Model::new(4u64 << 30);
         assert_eq!(ga102.mmio_read32(REG_GSP_RESET_PLM, 0), 0);
+    }
+
+    #[test]
+    fn ga10x_flush_sysmem_regs_shadowed_readback_and_reset() {
+        // GA102 guest: the shadowed flush-sysmem registers must return, on read,
+        // exactly what the guest wrote (never the host flush-buffer address).
+        let mut model = GuestBar0Model::new(8u64 << 30);
+        assert_eq!(model.mmio_read32(REG_PFB_NISO_FLUSH_SYSMEM_ADDR, 0), 0);
+        assert_eq!(model.mmio_read32(REG_PFB_NISO_FLUSH_SYSMEM_ADDR_HI, 0), 0);
+
+        let _ = model.mmio_write32(REG_PFB_NISO_FLUSH_SYSMEM_ADDR, 0x1234_5678);
+        let _ = model.mmio_write32(REG_PFB_NISO_FLUSH_SYSMEM_ADDR_HI, 0x0000_00ab);
+        assert_eq!(
+            model.mmio_read32(REG_PFB_NISO_FLUSH_SYSMEM_ADDR, 0),
+            0x1234_5678
+        );
+        assert_eq!(
+            model.mmio_read32(REG_PFB_NISO_FLUSH_SYSMEM_ADDR_HI, 0),
+            0x0000_00ab
+        );
+
+        // Cold reset clears the shadow state back to zero.
+        model.reset();
+        assert_eq!(model.mmio_read32(REG_PFB_NISO_FLUSH_SYSMEM_ADDR, 0), 0);
+        assert_eq!(model.mmio_read32(REG_PFB_NISO_FLUSH_SYSMEM_ADDR_HI, 0), 0);
+    }
+
+    #[test]
+    fn ga106_flush_sysmem_regs_shadowed_like_ga102() {
+        // GA106 guest uses the same GA10x register offsets and shadow semantics.
+        let mut model = GuestBar0Model::new_ga106(12u64 << 30);
+        let _ = model.mmio_write32(REG_PFB_NISO_FLUSH_SYSMEM_ADDR, 0xdead_beef);
+        let _ = model.mmio_write32(REG_PFB_NISO_FLUSH_SYSMEM_ADDR_HI, 0x0000_0042);
+        assert_eq!(
+            model.mmio_read32(REG_PFB_NISO_FLUSH_SYSMEM_ADDR, 0),
+            0xdead_beef
+        );
+        assert_eq!(
+            model.mmio_read32(REG_PFB_NISO_FLUSH_SYSMEM_ADDR_HI, 0),
+            0x0000_0042
+        );
+    }
+
+    #[test]
+    fn gb202_flush_sysmem_regs_stay_virtualized_zero() {
+        // GB202 behavior must be unchanged: its own FBHUB0_PCIE_FLUSH_SYSMEM_ADDR
+        // registers keep reading zero regardless of guest writes, and the GA10x
+        // NISO offsets are left to hardware (unmodeled, so read falls through).
+        let mut model = GuestBar0Model::new_gb202(4u64 << 30);
+        assert_eq!(model.mmio_read32(REG_GB202_FBHUB_PCIE_FLUSH_LO, 0), 0);
+        assert_eq!(model.mmio_read32(REG_GB202_FBHUB_PCIE_FLUSH_HI, 0), 0);
+
+        let _ = model.mmio_write32(REG_GB202_FBHUB_PCIE_FLUSH_LO, 0xdead_beef);
+        let _ = model.mmio_write32(REG_GB202_FBHUB_PCIE_FLUSH_HI, 0x1234_5678);
+        assert_eq!(model.mmio_read32(REG_GB202_FBHUB_PCIE_FLUSH_LO, 0), 0);
+        assert_eq!(model.mmio_read32(REG_GB202_FBHUB_PCIE_FLUSH_HI, 0), 0);
+
+        // The GA10x NISO offsets are unmodeled on GB202: reads fall through to the
+        // hardware allowlist, so the model must not claim them.
+        assert!(model.mmio_read32_opt(REG_PFB_NISO_FLUSH_SYSMEM_ADDR, 0).is_none());
+        assert!(model.mmio_read32_opt(REG_PFB_NISO_FLUSH_SYSMEM_ADDR_HI, 0).is_none());
     }
 }

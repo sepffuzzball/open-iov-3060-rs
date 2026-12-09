@@ -58,6 +58,10 @@ MODULE_PARM_DESC(rebar_bar1, "Resize PF BAR1 via native PCIe ReBAR (8 GiB -> 4 G
 #define REG_PMC_BOOT_0_PROBE    0x00000000u
 #define REG_PMC_BOOT_42_PROBE   0x00000a00u
 #define VGPU_BAR0_ID_PROBE_LEN  0x00001000u
+/* NV_PFB_NISO_FLUSH_SYSMEM_ADDR / _HI: host GPU sysmem flush buffer target
+ * programmed by CPU-RM for GA10x GSP clients (see program_flush_sysmem_buffer). */
+#define REG_PFB_NISO_FLUSH_SYSMEM_ADDR    0x00100c10u
+#define REG_PFB_NISO_FLUSH_SYSMEM_ADDR_HI 0x00100c40u
 
 static struct vgpu_rs_dev *g_dev;
 
@@ -687,8 +691,67 @@ static int run_verified_core_selftest(void)
 }
 
 /* -------------------------------------------------------------------------
- * M3.1 Full GA102 570.144 GSP-RM Boot & Clean Teardown
+ * M3.1 Full GA102/GA106 570.144 GSP-RM Boot & Clean Teardown
  * ------------------------------------------------------------------------- */
+
+/*
+ * Program the host GPU sysmem flush buffer, as OGKM 570.144 does for GA10x
+ * under GSP (kmemsysInitFlushSysmemBuffer_GA100 /
+ * kmemsysProgramSysmemFlushBuffer_GA100).  Without it the GPU's periodic flush
+ * targets IOVA 0 and faults continuously under a translated IOMMU domain.
+ *
+ * NV_PFB_NISO_FLUSH_SYSMEM_ADDR   (0x100c10) value = (dma >> 8) & 0xffffffff
+ * NV_PFB_NISO_FLUSH_SYSMEM_ADDR_HI (0x100c40) value = (dma >> 40) & 0x7f
+ * HI must be programmed before LO.  SHIFT=8, so the buffer is at least
+ * 256-byte aligned (a page is fine).  GA102/GA106 only; GB202 programs its own
+ * FBHUB0_PCIE_FLUSH_SYSMEM_ADDR registers on the GSP side.
+ */
+static int program_flush_sysmem_buffer(struct vgpu_rs_dev *d)
+{
+	u64 aligned;
+	u32 lo, hi, rlo, rhi;
+
+	d->flush_va = dma_alloc_coherent(&d->pdev->dev, PAGE_SIZE,
+					 &d->flush_dma, GFP_KERNEL);
+	if (!d->flush_va)
+		return -ENOMEM;
+	memset(d->flush_va, 0, PAGE_SIZE);
+
+	aligned = d->flush_dma >> 8;
+	lo = (u32)(aligned & 0xffffffffu);
+	hi = (u32)((aligned >> 32) & 0x7fu);
+
+	/* HI must be programmed before LO (OGKM writes _HI then _LO). */
+	kmod_mmio_write32(d, REG_PFB_NISO_FLUSH_SYSMEM_ADDR_HI, hi);
+	kmod_mmio_write32(d, REG_PFB_NISO_FLUSH_SYSMEM_ADDR, lo);
+
+	rhi = kmod_mmio_read32(d, REG_PFB_NISO_FLUSH_SYSMEM_ADDR_HI);
+	rlo = kmod_mmio_read32(d, REG_PFB_NISO_FLUSH_SYSMEM_ADDR);
+	if (rhi != hi || rlo != lo) {
+		pr_err("vgpu_rs: sysmem flush buffer readback mismatch "
+		       "(LO=0x%08x/0x%08x HI=0x%08x/0x%08x)\n",
+		       rlo, lo, rhi, hi);
+		dma_free_coherent(&d->pdev->dev, PAGE_SIZE, d->flush_va,
+				  d->flush_dma);
+		d->flush_va = NULL;
+		return -EIO;
+	}
+	pr_info("vgpu_rs: sysmem flush buffer dma=0x%llx (LO=0x%08x HI=0x%08x)\n",
+		(u64)d->flush_dma, rlo, rhi);
+	return 0;
+}
+
+/* De-program (LO then HI) before releasing the page: free only when GSP is not
+ * running, otherwise a still-running GSP would read a freed buffer. */
+static void free_flush_sysmem_buffer(struct vgpu_rs_dev *d)
+{
+	if (!d || !d->flush_va)
+		return;
+	kmod_mmio_write32(d, REG_PFB_NISO_FLUSH_SYSMEM_ADDR, 0);
+	kmod_mmio_write32(d, REG_PFB_NISO_FLUSH_SYSMEM_ADDR_HI, 0);
+	dma_free_coherent(&d->pdev->dev, PAGE_SIZE, d->flush_va, d->flush_dma);
+	d->flush_va = NULL;
+}
 
 static void free_boot_staging(struct vgpu_rs_dev *d)
 {
@@ -709,6 +772,8 @@ static void free_boot_staging(struct vgpu_rs_dev *d)
 	d->rpc_tx_buf = NULL;
 	kvfree(d->rpc_rx_buf);
 	d->rpc_rx_buf = NULL;
+
+	free_flush_sysmem_buffer(d);
 
 	if (d->rusd_va) {
 		dma_free_coherent(&d->pdev->dev, 4096, d->rusd_va, d->rusd_dma);
@@ -1194,6 +1259,9 @@ static int run_teardown_if_needed(struct vgpu_rs_dev *d)
 		pr_info("vgpu_rs: M3.1 GB202 teardown CLEAN (WPR2_HI=0x%08x RISCV_CPUCTL=0x%08x state=%u)\n",
 			wpr2_hi, rv, vgpu_boot_state(&d->boot));
 		d->gsp_booted = false;
+		/* GSP is no longer running, so it is safe to release the sysmem
+		 * flush buffer (no-op on GB202, which never programs it). */
+		free_flush_sysmem_buffer(d);
 		return 0;
 	}
 
@@ -1215,6 +1283,9 @@ static int run_teardown_if_needed(struct vgpu_rs_dev *d)
 	pr_info("vgpu_rs: M3.1 teardown CLEAN (WPR2_HI=0x%08x RISCV_CPUCTL=0x%08x state=%u)\n",
 		wpr2_hi, rv, vgpu_boot_state(&d->boot));
 	d->gsp_booted = false;
+	/* WPR2 is down and booter_unload succeeded: GSP is no longer running, so
+	 * it is safe to release the sysmem flush buffer. */
+	free_flush_sysmem_buffer(d);
 	return 0;
 }
 
@@ -1802,6 +1873,16 @@ static int run_m3_1_full_boot(struct vgpu_rs_dev *d,
 		wpr.wpr_heap_size >> 20, wpr.fwimage_offset,
 		wpr.bootloader_offset, wpr.frts_offset);
 
+	/* 1b. Program the host GPU sysmem flush buffer BEFORE any GSP start (bus
+	 * mastering is already enabled; this is before FWSEC-FRTS / booter load).
+	 * GA102/GA106 GSP-RM normally programs these registers itself; without it
+	 * the GPU's periodic flush reads IOVA 0 and faults under a translated
+	 * IOMMU domain.  GB202 programs its own FBHUB flush regs, so this is
+	 * GA10x-only (run_m3_1_full_boot is never reached on GB202). */
+	rc = program_flush_sysmem_buffer(d);
+	if (rc)
+		goto out_tmp;
+
 	/* 2. Read VBIOS PROM & locate FWSEC V3 in Rust. */
 	rom_buf = vzalloc(VGPU_PROM_MAX_BYTES);
 	if (!rom_buf)
@@ -2119,6 +2200,56 @@ static void vgpu_rs_try_rebar_bar1(struct pci_dev *pdev)
 	}
 }
 
+/* Side-effect-free identity check: config space / pci_dev fields only, no BAR
+ * access, no power or driver state changes. Runs BEFORE the power-lock and
+ * driver detach so a wrong or busy target is refused without touching it. */
+static void snapshot_bound_driver(struct pci_dev *pdev, char *drvname,
+				  size_t len)
+{
+	const struct device_driver *drv;
+
+	drvname[0] = '\0';
+	device_lock(&pdev->dev);
+	drv = pdev->dev.driver;
+	if (drv && drv->name)
+		strscpy(drvname, drv->name, len);
+	device_unlock(&pdev->dev);
+}
+
+static int check_target_identity(struct pci_dev *pdev)
+{
+	char drvname[16];
+
+	if (pdev->vendor != PCI_VENDOR_ID_NVIDIA) {
+		pr_err("vgpu_rs: %s vendor 0x%04x is not NVIDIA (0x10de)\n",
+		       pci_name(pdev), pdev->vendor);
+		return -ENODEV;
+	}
+	if (pdev->device != 0x2204 && pdev->device != 0x2504 &&
+	    pdev->device != 0x2b85) {
+		pr_err("vgpu_rs: %s device 0x%04x unsupported (need GA102 0x2204, GA106 0x2504, or GB202 0x2b85)\n",
+		       pci_name(pdev), pdev->device);
+		return -ENODEV;
+	}
+	if (PCI_FUNC(pdev->devfn) != 0) {
+		pr_err("vgpu_rs: %s is function %u; only function 0 is claimable\n",
+		       pci_name(pdev), PCI_FUNC(pdev->devfn));
+		return -ENODEV;
+	}
+	if (pci_num_vf(pdev) != 0) {
+		pr_err("vgpu_rs: %s has %u SR-IOV VFs enabled; disable SR-IOV first\n",
+		       pci_name(pdev), pci_num_vf(pdev));
+		return -EBUSY;
+	}
+	snapshot_bound_driver(pdev, drvname, sizeof(drvname));
+	if (drvname[0] && strcmp(drvname, "vfio-pci") != 0) {
+		pr_err("vgpu_rs: %s bound to %s; stop the %s stack first\n",
+		       pci_name(pdev), drvname, drvname);
+		return -EBUSY;
+	}
+	return 0;
+}
+
 static int probe_target_gpu(struct vgpu_rs_dev *d)
 {
 	struct vgpu_mmio_ops mmio = {
@@ -2360,6 +2491,19 @@ static void cleanup_dev(struct vgpu_rs_dev *d)
 		power_unlock_dev(d->pdev);
 		power_unlock_dev(d->sibling);
 		power_unlock_dev(d->bridge);
+		/* Runtime-PM symmetry (Astra #26): releasing our hold is not
+		 * enough.  When vfio-pci unbinds it leaves the GPU
+		 * pm_runtime_forbid()'d plus one pm_runtime_get_noresume()
+		 * reference (vfio_pci_core_unregister_device), so the device
+		 * stays permanently active regardless of our put_sync.  Lift the
+		 * forbid for the GPU (which vfio-pci itself forbid); the bridge
+		 * and sibling were only ever ours (get_sync/put_sync), never
+		 * forbidden, so leave them alone.  pm_runtime_allow() is a no-op
+		 * if the device was already allowed (e.g. it was unbound rather
+		 * than vfio-pci owned), and it drops the forbid's usage increment
+		 * so a later vfio-pci register (pm_runtime_allow +
+		 * pm_runtime_put) restores a clean, idlable state. */
+		pm_runtime_allow(&d->pdev->dev);
 	}
 	pci_dev_put(d->sibling);
 	pci_dev_put(d->bridge);
@@ -2370,6 +2514,7 @@ static void cleanup_dev(struct vgpu_rs_dev *d)
 static int __init vgpu_rs_init(void)
 {
 	struct vgpu_rs_dev *d;
+	char drvname[16];
 	int dom = 0, rc;
 	unsigned int bus = 0, dev = 0, fn = 0;
 
@@ -2415,11 +2560,33 @@ static int __init vgpu_rs_init(void)
 	if (d->pdev->bus && d->pdev->bus->self)
 		d->bridge = pci_dev_get(d->pdev->bus->self);
 
+	/* Rule #0: side-effect-free identity gate BEFORE power-lock / unbind so
+	 * a wrong or busy target is refused without touching power or the driver. */
+	rc = check_target_identity(d->pdev);
+	if (rc) {
+		pci_dev_put(d->pdev);
+		pci_dev_put(d->sibling);
+		pci_dev_put(d->bridge);
+		kfree(d);
+		return rc;
+	}
+
 	/* Rule #1: power-lock root port + sibling + GPU BEFORE unbinding driver. */
 	power_lock_dev(d->bridge);
 	power_lock_dev(d->sibling);
 	power_lock_dev(d->pdev);
 	d->pm_locked = true;
+
+	/* Re-check the binding now that the GPU is power-locked: it must still be
+	 * unbound or bound to vfio-pci.  The lock is dropped before calling
+	 * device_release_driver(), which takes the device mutex itself. */
+	snapshot_bound_driver(d->pdev, drvname, sizeof(drvname));
+	if (drvname[0] && strcmp(drvname, "vfio-pci") != 0) {
+		pr_err("vgpu_rs: %s bound to %s after power-lock; aborting takeover\n",
+		       pci_name(d->pdev), drvname);
+		rc = -EBUSY;
+		goto err_pm;
+	}
 
 	device_release_driver(&d->pdev->dev);
 
@@ -2432,6 +2599,10 @@ static int __init vgpu_rs_init(void)
 	g_dev = d;
 	(void)vgpu_fault_test_init();
 	return 0;
+
+err_pm:
+	cleanup_dev(d);
+	return rc;
 }
 
 static void __exit vgpu_rs_exit(void)

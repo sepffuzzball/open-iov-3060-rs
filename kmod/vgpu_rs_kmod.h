@@ -122,6 +122,13 @@ struct vgpu_rs_dev {
 	u32 booter_unload_size;
 	struct vgpu_brom_params booter_unload_brom;
 
+	/* Host GPU sysmem flush buffer targeted by NV_PFB_NISO_FLUSH_SYSMEM_ADDR
+	 * and _HI (GA102/GA106).  GSP-RM normally programs these itself; we do it
+	 * so the GPU's periodic flush never reads IOVA 0 under a translated IOMMU
+	 * domain.  Free only after a clean GSP teardown (retained on failure). */
+	void *flush_va;
+	dma_addr_t flush_dma;
+
 	/* Status queue cursor */
 	bool stat_linked;
 	u32 stat_msg_count;
