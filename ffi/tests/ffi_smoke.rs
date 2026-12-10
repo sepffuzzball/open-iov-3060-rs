@@ -540,6 +540,7 @@ fn ce_shadow_addr_domain_flags_persist_across_ffi_batches() {
         stage_precopy_sys: Some(stage_sys_cb),
         stage_precopy_va: Some(stage_va_cb),
         stage_precopy_fill: Some(stage_fill_cb),
+        note_mmu_invalidate: None,
     };
 
     let mut storage = [0u64; 1024];

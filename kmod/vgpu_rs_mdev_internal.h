@@ -555,6 +555,15 @@ struct vgpu_rs_mdev {
 	atomic64_t prof_mmu_ns;
 	atomic64_t prof_large_sys_ok;
 	atomic64_t prof_large_sys_fallback;
+
+	/* BAR1 PT dirty-marking policy state (see vgpu_bar1_mark.h). */
+	u64 bar1_pt_last_mark_ns;         /* ktime_get_ns() at last BAR1 PT mark (WRITE_ONCE) */
+	atomic_t bar1_pt_inval_seen;      /* 1 = a guest TLB/MMU invalidate was observed (latch) */
+	atomic64_t prof_bar1_marks;       /* total number of BAR1 PT marks applied */
+	atomic64_t prof_bar1_mark_change;    /* marks triggered by BAR1 mapping change */
+	atomic64_t prof_bar1_mark_invalidate; /* marks triggered by guest invalidate */
+	atomic64_t prof_bar1_mark_period;     /* marks triggered by periodic safety net */
+	atomic64_t prof_bar1_mark_always;     /* marks triggered by mode-2 always */
 };
 
 struct vgpu_run_entry {
@@ -713,8 +722,13 @@ void vgpu_hw_bar1_fini(struct vgpu_rs_dev *d);
 void vgpu_hw_bar1_init(struct vgpu_rs_dev *d);
 bool mdev_revoke_bar1_hw(struct vgpu_rs_mdev *m);
 void mdev_mark_bar1_mapped_pts_dirty(struct vgpu_rs_mdev *m);
-int mdev_sync_bar1_hw(struct vgpu_rs_mdev *m);
+int mdev_sync_bar1_hw(struct vgpu_rs_mdev *m, bool *changed);
 int mdev_update_bar1_root_and_sync(struct vgpu_rs_mdev *m, u64 entry);
+
+/* BAR1 PT dirty-marking policy helpers (defined in mdev_bar.c). */
+void mdev_bar1_note_invalidate(struct vgpu_rs_mdev *m);
+unsigned int mdev_bar1_apply_mark(struct vgpu_rs_mdev *m, unsigned int reasons);
+void mdev_bar1_maybe_mark(struct vgpu_rs_mdev *m, bool bar1_changed);
 
 struct vgpu_ce_retry_sem {
 	bool needed;
@@ -906,6 +920,10 @@ static inline u32 mdev_pcfg_off(const struct vgpu_rs_mdev *m)
 }
 
 extern bool vgpu_gb202_bar1_ept;
+/* BAR1 PT dirty-marking policy (module params bar1_pt_dirty_mode /
+ * bar1_pt_dirty_period_us; declared in mdev_vfio.c, read with READ_ONCE). */
+extern int vgpu_bar1_pt_dirty_mode;
+extern int vgpu_bar1_pt_dirty_period_us;
 
 static inline bool mdev_gb202_eng_to_runlist(u32 eng_type, bool allow_null_gr0,
 					     u32 *out_rl)

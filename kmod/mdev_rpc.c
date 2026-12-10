@@ -148,7 +148,7 @@ static int guest_post_status_record(struct vgpu_rs_mdev *m, u32 function,
 			m->active_doorbells++;
 		mutex_unlock(&m->chan_lock);
 		if (admitted) {
-			(void)mdev_sync_bar1_hw(m);
+			(void)mdev_sync_bar1_hw(m, NULL);
 			mutex_lock(&m->chan_lock);
 			if (m->active_doorbells > 0u)
 				m->active_doorbells--;
@@ -687,7 +687,7 @@ bool guest_free_all_root_clients(struct vgpu_rs_mdev *m)
 			if (rc != 0) {
 				all_ok = false;
 				mutex_lock(&m->chan_lock);
-				m->teardown_quarantined = true;
+				WRITE_ONCE(m->teardown_quarantined, true);
 				mutex_unlock(&m->chan_lock);
 				if (rc == -ETIMEDOUT)
 					break;
@@ -802,15 +802,35 @@ static void mdev_golden_reset_unlocked(struct vgpu_rs_dev *d, bool force_hw_stop
 
 static bool mdev_rpc_dispatch_allowed(struct vgpu_rs_mdev *m)
 {
-	bool ok;
+	/* Lock-free fast path for the steady running state.  Every latch read
+	 * here uses READ_ONCE, and every writer of the same fields uses WRITE_ONCE
+	 * (pf_fatal_reset is already WRITE_ONCE-written at the two PF-stop sites;
+	 * teardown_quarantined and rel_fsm are now WRITE_ONCE/read-once guarded),
+	 * so this is a single-word-on-word atomic check that does not contend on
+	 * chan_lock in the common success case.  The release-FSM state is a
+	 * u32-backed monotonic field (vgpu_release_state reads only state_code),
+	 * safe to peek without the lock.
+	 *
+	 * We only drop into the chan_lock path when a latch indicates a state
+	 * transition (fatal reset latched, teardown quarantined, or the release
+	 * FSM is no longer Active).  That slower path takes a consistent snapshot
+	 * so a teardown racing the fast path cannot let us dispatch a command that
+	 * must not be consumed (it blocks on chan_lock, then sees the new state). */
+	if (!READ_ONCE(m->parent->pf_fatal_reset) &&
+	    !READ_ONCE(m->teardown_quarantined) &&
+	    (!READ_ONCE(m->rel_fsm) ||
+	     vgpu_release_state(m->rel_fsm) == VGPU_REL_STATE_ACTIVE))
+		return true;
 
-	if (READ_ONCE(m->parent->pf_fatal_reset))
-		return false;
-	mutex_lock(&m->chan_lock);
-	ok = !m->teardown_quarantined &&
-	     (!m->rel_fsm || vgpu_release_state(m->rel_fsm) == VGPU_REL_STATE_ACTIVE);
-	mutex_unlock(&m->chan_lock);
-	return ok;
+	{
+		bool ok;
+
+		mutex_lock(&m->chan_lock);
+		ok = !m->teardown_quarantined &&
+		     (!m->rel_fsm || vgpu_release_state(m->rel_fsm) == VGPU_REL_STATE_ACTIVE);
+		mutex_unlock(&m->chan_lock);
+		return ok;
+	}
 }
 
 static bool guest_has_root_slot(struct vgpu_rs_mdev *m)
@@ -1413,6 +1433,10 @@ static uint32_t mdev_rpc_update_bar_pde_checked_cb(void *vctx, uint32_t bar_type
 
 	pr_info("vgpu_rs[vm%u]: RPC #%llu UPDATE_BAR_PDE type=%u entry=0x%llx shift=%llu\n",
 		m->vm_id, m->rpc_count, bar_type, entry, shift);
+	/* A BAR1/BAR2 page-directory update is a guest mapping change: latch it so
+	 * an event-driven doorbell (bar1_pt_dirty_mode=1) re-marks BAR1-overlapping
+	 * PTs rather than relying on the unconditional doorbell mark. */
+	mdev_bar1_note_invalidate(m);
 	if (bar_type == 1u) {
 		spin_lock_irqsave(&m->bar_root_lock, rflags);
 		m->bar2_pd3e = entry;
@@ -1421,7 +1445,7 @@ static uint32_t mdev_rpc_update_bar_pde_checked_cb(void *vctx, uint32_t bar_type
 		atomic_inc(&m->va_tlb_gen);
 		spin_unlock_irqrestore(&m->bar_root_lock, rflags);
 		/* Opportunistic BAR1 sync must not fail an already-applied BAR2 update. */
-		(void)mdev_sync_bar1_hw(m);
+		(void)mdev_sync_bar1_hw(m, NULL);
 		return 1u;
 	}
 	if (bar_type == 0u || bar_type == 2u)
@@ -1443,6 +1467,9 @@ static uint32_t mdev_rpc_unload_guest_cb(void *vctx)
 
 	pr_info("vgpu_rs[vm%u]: RPC #%llu fn=47 (UNLOADING_GUEST_DRIVER) -> checked quiesce & teardown\n",
 		m->vm_id, m->rpc_count);
+	/* Unloading the guest driver tears down every channel/root mapping: latch
+	 * an observed invalidate for the doorbell mark policy. */
+	mdev_bar1_note_invalidate(m);
 	/* Route RPC 47 through the full checked admission-close/drain/free/unpin
 	 * barrier, propagate late BAR1 revoke failure, and derive final status from
 	 * whether admission actually reopened cleanly under chan_lock (Astra R7/R8/R9 #4). */
@@ -1465,7 +1492,7 @@ static uint32_t mdev_rpc_unload_guest_cb(void *vctx)
 	if (!rev_ok) {
 		if (m->rel_fsm)
 			(void)vgpu_release_step(m->rel_fsm, VGPU_REL_OP_QUARANTINE, 0u);
-		m->teardown_quarantined = true;
+		WRITE_ONCE(m->teardown_quarantined, true);
 	}
 	mutex_unlock(&m->chan_lock);
 	if (!rev_ok)
@@ -2348,7 +2375,7 @@ static uint32_t mdev_rpc_golden_try_cb(void *vctx, uint32_t ch_ho,
 		pr_err("vgpu_rs[vm%u]: golden PROMOTE_CTX replay rollback FAILED — quarantining VM\n",
 		       m->vm_id);
 		mutex_lock(&m->chan_lock);
-		m->teardown_quarantined = true;
+		WRITE_ONCE(m->teardown_quarantined, true);
 		mutex_unlock(&m->chan_lock);
 	}
 	if (!golden_emul && !claimed)
@@ -2479,8 +2506,13 @@ static void mdev_rpc_sync_vas_cb(void *vctx, uint32_t mark_bar1_pts_dirty)
 {
 	struct vgpu_rs_mdev *m = vctx;
 
-	if (mark_bar1_pts_dirty)
-		mdev_mark_bar1_mapped_pts_dirty(m);
+	if (mark_bar1_pts_dirty) {
+		/* GSP asked us to refresh BAR1-overlapping PTs: treat as an observed
+		 * invalidate event (latched for the doorbell path) and mark under the
+		 * active policy so mode-1 does not lose this refresh. */
+		mdev_bar1_note_invalidate(m);
+		mdev_bar1_maybe_mark(m, false);
+	}
 	mdev_sync_all_vas(m);
 }
 
@@ -2677,10 +2709,13 @@ static void mdev_rpc_free_commit_cb(void *vctx, uint32_t hr, uint32_t hp,
 			    mdev_flush_phys_mmu(m->parent) == 0) {
 				mdev_dispose_confirmed_shadows_locked(m, true, true);
 			} else {
-				m->teardown_quarantined = true;
+				WRITE_ONCE(m->teardown_quarantined, true);
 			}
 		}
 		mdev_note_unresolved_shadow_stats_locked(m);
+		/* Freeing a root's channels invalidates their instance/PT leaves:
+		 * latch an observed invalidate for the doorbell mark policy. */
+		mdev_bar1_note_invalidate(m);
 		mutex_unlock(&m->chan_lock);
 	} else {
 		mutex_lock(&m->chan_lock);
@@ -2743,7 +2778,7 @@ static void mdev_rpc_free_commit_cb(void *vctx, uint32_t hr, uint32_t hp,
 			    mdev_flush_phys_mmu(m->parent) == 0) {
 				mdev_dispose_confirmed_shadows_locked(m, true, true);
 			} else {
-				m->teardown_quarantined = true;
+				WRITE_ONCE(m->teardown_quarantined, true);
 			}
 		}
 		mdev_note_unresolved_shadow_stats_locked(m);
@@ -2787,7 +2822,7 @@ static int32_t mdev_rpc_set_pd_prep_cb(void *vctx, uint32_t hc, uint32_t hvas,
 	if (m->pt_any_changed || m->mmu_flush_pending) {
 		if (mdev_flush_phys_mmu(m->parent) != 0) {
 			m->mmu_flush_pending = true;
-			m->teardown_quarantined = true;
+			WRITE_ONCE(m->teardown_quarantined, true);
 			mutex_unlock(&m->chan_lock);
 			pr_err("vgpu_rs[vm%u]: SET_PAGE_DIR MMU flush failed — rejecting publication\n",
 			       m->vm_id);
@@ -2818,6 +2853,9 @@ static void mdev_rpc_set_pd_commit_cb(void *vctx, int32_t slot_idx, uint32_t hc,
 	m->set_pd3[slot_idx].mirror_dma = mirror_dma;
 	m->set_pd3[slot_idx].active = true;
 	atomic_set(&m->pt_vram_dirty, 1);
+	/* SET_PAGE_DIR installs a new guest PD: latch an observed mapping change /
+	 * invalidate so an event-driven doorbell re-marks BAR1-overlapping PTs. */
+	mdev_bar1_note_invalidate(m);
 	mutex_unlock(&m->chan_lock);
 }
 
@@ -3294,7 +3332,7 @@ int vgpu_rs_gsp_thread(void *data)
 				if (!rev_ok) {
 					if (m->rel_fsm)
 						(void)vgpu_release_step(m->rel_fsm, VGPU_REL_OP_QUARANTINE, 0u);
-					m->teardown_quarantined = true;
+					WRITE_ONCE(m->teardown_quarantined, true);
 				}
 				mutex_unlock(&m->chan_lock);
 

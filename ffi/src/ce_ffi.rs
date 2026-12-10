@@ -181,6 +181,11 @@ pub type VgpuCeStageFillFn = unsafe extern "C" fn(
     len: usize,
 ) -> u32;
 
+/// Observe a guest MMU TLB invalidation emitted through a shadowed CE pushbuffer
+/// (NVC56F MEM_OP `MMU_TLB_INVALIDATE` / `TARGETED`).  Optional: when NULL the
+/// trait default no-op applies (used by the FFI test impls).
+pub type VgpuCeNoteMmuInvalidateFn = unsafe extern "C" fn(ctx: *mut c_void) -> u32;
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct VgpuCeScanOpsC {
@@ -193,6 +198,7 @@ pub struct VgpuCeScanOpsC {
     pub stage_precopy_sys: Option<VgpuCeStageSysFn>,
     pub stage_precopy_va: Option<VgpuCeStageVaFn>,
     pub stage_precopy_fill: Option<VgpuCeStageFillFn>,
+    pub note_mmu_invalidate: Option<VgpuCeNoteMmuInvalidateFn>,
 }
 
 #[repr(C)]
@@ -246,6 +252,7 @@ struct CCeOps {
     stage_precopy_sys: VgpuCeStageSysFn,
     stage_precopy_va: VgpuCeStageVaFn,
     stage_precopy_fill: VgpuCeStageFillFn,
+    note_mmu_invalidate: Option<VgpuCeNoteMmuInvalidateFn>,
 }
 
 impl CeScanOps for CCeOps {
@@ -293,6 +300,12 @@ impl CeScanOps for CCeOps {
     fn stage_precopy_fill(&mut self, kind: u8, ca: u32, cb: u32, h_pa: u64, len: usize) -> bool {
         // SAFETY: Caller guarantees `stage_precopy_fill` and `ctx` remain valid during the scan.
         unsafe { (self.stage_precopy_fill)(self.ctx, kind, ca, cb, h_pa, len) != 0 }
+    }
+    fn note_mmu_invalidate(&mut self) {
+        if let Some(note) = self.note_mmu_invalidate {
+            // SAFETY: Caller guarantees `note_mmu_invalidate` and `ctx` remain valid during the scan.
+            let _ = unsafe { (note)(self.ctx) };
+        }
     }
 }
 
@@ -525,6 +538,7 @@ pub unsafe extern "C" fn vgpu_ce_scan_pb_v1(
         stage_precopy_sys,
         stage_precopy_va,
         stage_precopy_fill,
+        note_mmu_invalidate: c_ops.note_mmu_invalidate,
     };
     let res = ce_scan_pb_v1(st, &mut rust_ops, pb_slice);
     // SAFETY: `out_dirty` validated non-null and aligned.

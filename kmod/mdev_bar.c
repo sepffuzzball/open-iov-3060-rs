@@ -4,6 +4,70 @@
  */
 
 #include "vgpu_rs_mdev_internal.h"
+#include "vgpu_bar1_mark.h"
+
+/* -------------------------------------------------------------------------
+ * BAR1 PT dirty-marking policy (bar1_pt_dirty_mode / bar1_pt_dirty_period_us)
+ * ------------------------------------------------------------------------- */
+
+/* Observe a guest TLB/MMU invalidate by latching it; the next doorbell (or the
+ * invalidate handler itself) consumes the latch and, under mode 1, marks the
+ * BAR1-overlapping PT pages dirty.  Safe to call from any context. */
+void mdev_bar1_note_invalidate(struct vgpu_rs_mdev *m)
+{
+	atomic_set(&m->bar1_pt_inval_seen, 1);
+}
+
+/* Account a just-applied BAR1 PT mark in the PROF counters by reason. */
+unsigned int mdev_bar1_apply_mark(struct vgpu_rs_mdev *m, unsigned int reasons)
+{
+	atomic64_inc(&m->prof_bar1_marks);
+	if (reasons & VGPU_BAR1_MARK_REASON_CHANGE)
+		atomic64_inc(&m->prof_bar1_mark_change);
+	if (reasons & VGPU_BAR1_MARK_REASON_INVALIDATE)
+		atomic64_inc(&m->prof_bar1_mark_invalidate);
+	if (reasons & VGPU_BAR1_MARK_REASON_PERIOD)
+		atomic64_inc(&m->prof_bar1_mark_period);
+	if (reasons & VGPU_BAR1_MARK_REASON_ALWAYS)
+		atomic64_inc(&m->prof_bar1_mark_always);
+	return reasons;
+}
+
+/* Decide whether to mark BAR1-overlapping PT pages dirty for this doorbell.
+ * bar1_pt_dirty_mode=2 (ALWAYS, the production default) preserves the current
+ * behavior: mark unconditionally.  mode=1 is event-driven (mapping change,
+ * observed guest invalidate, or the periodic safety-net window elapsed).
+ * mode=0 never marks on a doorbell (diagnostic; correctness relies on the
+ * explicit invalidate event). */
+void mdev_bar1_maybe_mark(struct vgpu_rs_mdev *m, bool bar1_changed)
+{
+	int mode = READ_ONCE(vgpu_bar1_pt_dirty_mode);
+	unsigned int reasons;
+
+	if (mode == VGPU_BAR1_MARK_MODE_NEVER)
+		return;
+
+	if (mode == VGPU_BAR1_MARK_MODE_ALWAYS) {
+		reasons = VGPU_BAR1_MARK_REASON_ALWAYS;
+	} else {
+		int invalidate_seen = (atomic_xchg(&m->bar1_pt_inval_seen, 0) != 0);
+		int period_elapsed;
+		u64 now = ktime_get_ns();
+		u64 last = READ_ONCE(m->bar1_pt_last_mark_ns);
+		u64 period_ns = (u64)READ_ONCE(vgpu_bar1_pt_dirty_period_us) * 1000u;
+
+		period_elapsed = vgpu_bar1_period_elapsed(last, now, period_ns);
+
+		reasons = vgpu_bar1_mark_decide((unsigned int)mode, bar1_changed,
+					        invalidate_seen, period_elapsed);
+	}
+
+	if (reasons != VGPU_BAR1_MARK_REASON_NONE) {
+		mdev_mark_bar1_mapped_pts_dirty(m);
+		WRITE_ONCE(m->bar1_pt_last_mark_ns, ktime_get_ns());
+		(void)mdev_bar1_apply_mark(m, reasons);
+	}
+}
 
 /* -------------------------------------------------------------------------
  * PCI config space init & access (GA102 RTX 3090 10de:2204)
@@ -892,7 +956,7 @@ static void mdev_handle_legacy_doorbell(struct vgpu_rs_mdev *m, u32 host_tok)
 			if (ev_rc != 0) {
 				if (m->rel_fsm)
 					(void)vgpu_release_step(m->rel_fsm, VGPU_REL_OP_QUARANTINE, 0u);
-				m->teardown_quarantined = true;
+				WRITE_ONCE(m->teardown_quarantined, true);
 				pr_err("vgpu_rs[vm%u]: failed to evict aborted CE PT overlay rc=%d — quarantining\n",
 				       m->vm_id, ev_rc);
 			}
@@ -1033,6 +1097,7 @@ static void mdev_handle_doorbell(struct vgpu_rs_mdev *m, u32 off, u32 guest_tok)
 	u32 host_tok = 0;
 	int tlk_rc;
 	u64 db_t0 = ktime_get_ns();
+	bool bar1_changed = false;
 
 	/* Gate admission AND account this doorbell in active_doorbells BEFORE
 	 * preliminary BAR1/VAS sync so teardown cannot race hardware programming
@@ -1043,7 +1108,7 @@ static void mdev_handle_doorbell(struct vgpu_rs_mdev *m, u32 off, u32 guest_tok)
 		return;
 	}
 
-	if (mdev_bar1_needs_sync(m) && mdev_sync_bar1_hw(m) != 0) {
+	if (mdev_bar1_needs_sync(m) && mdev_sync_bar1_hw(m, &bar1_changed) != 0) {
 		pr_err_ratelimited("vgpu_rs[vm%u]: BLOCKED DOORBELL tok=0x%x (BAR1 sync/flush failed)\n",
 				   m->vm_id, guest_tok);
 		goto doorbell_out;
@@ -1054,7 +1119,7 @@ static void mdev_handle_doorbell(struct vgpu_rs_mdev *m, u32 off, u32 guest_tok)
 		wait_event_timeout(m->reconcile_wq,
 				   READ_ONCE(m->ce_reconcile_pending) == 0u,
 				   msecs_to_jiffies(2000));
-	mdev_mark_bar1_mapped_pts_dirty(m);
+	mdev_bar1_maybe_mark(m, bar1_changed);
 	{
 		int vas_rc = mdev_sync_all_vas(m);
 		if (vas_rc != 0) {
@@ -1127,13 +1192,13 @@ void mdev_bar0_write(struct vgpu_rs_mdev *m, u32 off, const void *src, size_t co
 		u32 bval = get_unaligned_le32(src);
 		if ((bval & 0x80000000u) && mdev_doorbell_enter(m)) {
 			mdev_bar1_mark_dirty(m);
-			(void)mdev_sync_bar1_hw(m);
+			(void)mdev_sync_bar1_hw(m, NULL);
 			mdev_doorbell_exit(m);
 		}
 	}
 	if (count == 4 && off == 0x00100cb8u) {
 		if (mdev_doorbell_enter(m)) {
-			(void)mdev_sync_bar1_hw(m);
+			(void)mdev_sync_bar1_hw(m, NULL);
 			mdev_doorbell_exit(m);
 		}
 	}
@@ -1190,11 +1255,14 @@ void mdev_bar0_write(struct vgpu_rs_mdev *m, u32 off, const void *src, size_t co
 			wake_up_interruptible(&m->gsp_wq);
 			break;
 		case VGPU_TRAP_MMU_INVALIDATE:
-			/* Join the same admission/drain barrier as doorbells so teardown
+			/* Observe the guest TLB/MMU invalidate so an event-driven
+			 * doorbell (bar1_pt_dirty_mode=1) marks BAR1-overlapping PTs.
+			 * Join the same admission/drain barrier as doorbells so teardown
 			 * cannot race BAR1/VAS hardware sync (Astra R5 #4, R11 #10). */
+			mdev_bar1_note_invalidate(m);
 			if (mdev_doorbell_enter(m)) {
-				(void)mdev_sync_bar1_hw(m);
-				mdev_mark_bar1_mapped_pts_dirty(m);
+				(void)mdev_sync_bar1_hw(m, NULL);
+				mdev_bar1_maybe_mark(m, false);
 				(void)mdev_sync_all_vas(m);
 				mdev_doorbell_exit(m);
 			}

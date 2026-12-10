@@ -526,14 +526,14 @@ int mdev_protect_inst_base_ptes(struct vgpu_rs_mdev *m, u64 inst_base)
 	mdev_bar1_mark_dirty(m);
 	mutex_unlock(&m->pt_lock);
 	if (mdev_bar1_is_synced(m)) {
-		int brc = mdev_sync_bar1_hw(m);
+		int brc = mdev_sync_bar1_hw(m, NULL);
 		if (brc != 0)
 			rc = brc;
 	}
 	if (changed) {
 		int frc = mdev_flush_phys_mmu(m->parent);
 		if (frc != 0) {
-			m->teardown_quarantined = true;
+			WRITE_ONCE(m->teardown_quarantined, true);
 			rc = frc;
 		}
 	}
@@ -1416,7 +1416,7 @@ int mdev_sync_all_vas(struct vgpu_rs_mdev *m)
 		if (ret != 0) {
 			if (m->rel_fsm)
 				(void)vgpu_release_step(m->rel_fsm, VGPU_REL_OP_QUARANTINE, 0u);
-			m->teardown_quarantined = true;
+			WRITE_ONCE(m->teardown_quarantined, true);
 			m->mmu_flush_pending = true;
 			vgpu_fault_note_reconcile_quarantined();
 		}
@@ -2422,7 +2422,7 @@ static bool mdev_revoke_bar1_hw_locked(struct vgpu_rs_mdev *m,
 	(void)vgpu_bar1_sync_mark_revoked(&m->bar1_sync, flush_ok ? 1u : 0u);
 	spin_unlock_irqrestore(&m->bar1_sync_lock, bflags);
 	if (!flush_ok)
-		m->teardown_quarantined = true;
+		WRITE_ONCE(m->teardown_quarantined, true);
 	return flush_ok;
 }
 
@@ -2549,7 +2549,8 @@ static void mdev_bar1_note_2m_cb(void *ctx, uint64_t gpa)
 
 static int mdev_sync_bar1_hw_locked(struct vgpu_rs_mdev *m,
 				    const struct vgpu_bar1_slot *bslot,
-				    u64 *g_pd0, unsigned long *new_4k_bloom)
+				    u64 *g_pd0, unsigned long *new_4k_bloom,
+				    bool *changed)
 {
 	struct vgpu_rs_dev *d = m->parent;
 	struct vgpu_bar1_mirror_stats mstats;
@@ -2561,6 +2562,9 @@ static int mdev_sync_bar1_hw_locked(struct vgpu_rs_mdev *m,
 	uint64_t target_gen = 0;
 	unsigned long bflags, rflags;
 	bool was_synced, revoked;
+
+	if (changed)
+		*changed = false;
 
 	spin_lock_irqsave(&m->bar_root_lock, rflags);
 	revoked = m->bar1_revoked;
@@ -2686,6 +2690,8 @@ static int mdev_sync_bar1_hw_locked(struct vgpu_rs_mdev *m,
 	}
 
 	if (mstats.changed) {
+		if (changed)
+			*changed = true;
 		mdev_mark_bar1_mapped_pts_dirty_locked(m, false);
 		bitmap_copy(m->bar1_4k_bloom, new_4k_bloom, 65536);
 		memcpy(m->bar1_2m_pa, m->bar1_new_2m_pa, cb_ctx.new_2m_cnt * sizeof(u64));
@@ -2704,7 +2710,7 @@ static int mdev_sync_bar1_hw_locked(struct vgpu_rs_mdev *m,
 						 (size_t)bslot->pd0_bytes, true) != 0 ||
 			    mdev_flush_phys_mmu(d) != 0) {
 				(void)mdev_revoke_bar1_hw_locked(m, bslot);
-				m->teardown_quarantined = true;
+				WRITE_ONCE(m->teardown_quarantined, true);
 				return -EIO;
 			}
 			if (!now_synced || mstats.vid_cnt > 0 || mstats.sys_cnt > 0) {
@@ -2724,7 +2730,7 @@ static int mdev_sync_bar1_hw_locked(struct vgpu_rs_mdev *m,
 	}
 }
 
-int mdev_sync_bar1_hw(struct vgpu_rs_mdev *m)
+int mdev_sync_bar1_hw(struct vgpu_rs_mdev *m, bool *changed)
 {
 	struct vgpu_rs_dev *d = m->parent;
 	struct vgpu_bar1_slot bslot;
@@ -2732,6 +2738,8 @@ int mdev_sync_bar1_hw(struct vgpu_rs_mdev *m)
 	unsigned long *new_4k_bloom;
 	int rc;
 
+	if (changed)
+		*changed = false;
 	if (!mdev_bar1_slot_info(d, m->bar1_slot, &bslot) || !m->bar1_scratch ||
 	    mdev_bar1_mmap_end(m, d) <= mdev_bar1_mmap_start(m) ||
 	    READ_ONCE(m->bar1_revoked) || atomic_read(&m->open_count) <= 0)
@@ -2746,7 +2754,7 @@ int mdev_sync_bar1_hw(struct vgpu_rs_mdev *m)
 	}
 
 	mutex_lock(&m->pt_lock);
-	rc = mdev_sync_bar1_hw_locked(m, &bslot, g_pd0, new_4k_bloom);
+	rc = mdev_sync_bar1_hw_locked(m, &bslot, g_pd0, new_4k_bloom, changed);
 	mutex_unlock(&m->pt_lock);
 	kfree(g_pd0);
 	bitmap_free(new_4k_bloom);
@@ -2787,7 +2795,7 @@ int mdev_update_bar1_root_and_sync(struct vgpu_rs_mdev *m, u64 entry)
 		if (entry == 0ULL) {
 			rc = mdev_revoke_bar1_hw_locked(m, &bslot) ? 0 : -EIO;
 		} else {
-			rc = mdev_sync_bar1_hw_locked(m, &bslot, g_pd0, new_4k_bloom);
+			rc = mdev_sync_bar1_hw_locked(m, &bslot, g_pd0, new_4k_bloom, NULL);
 			if (rc != 0) {
 				spin_lock_irqsave(&m->bar_root_lock, rflags);
 				m->bar1_pd3e = 0ULL;

@@ -1055,6 +1055,15 @@ static uint32_t mdev_ce_stage_fill_cb(void *vctx, uint8_t kind, uint32_t ca, uin
 	return 1u;
 }
 
+static uint32_t mdev_ce_note_invalidate_cb(void *vctx)
+{
+	struct vgpu_ce_scan_cb_ctx *c = vctx;
+
+	if (c && c->m)
+		mdev_bar1_note_invalidate(c->m);
+	return 1u;
+}
+
 void mdev_free_staged_pbs(struct list_head *pbs)
 {
 	struct vgpu_ce_staged_pb *spb, *spb_tmp;
@@ -1098,7 +1107,7 @@ bool mdev_commit_staged_pbs(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch,
 				pr_err("vgpu_rs[vm%u]: CE pb writeback rollback FAILED on ho=0x%x — quarantining channel & VM\n",
 				       m->vm_id, ch->ho);
 				(void)vgpu_chan_submit_quarantine(&ch->submit);
-				m->teardown_quarantined = true;
+				WRITE_ONCE(m->teardown_quarantined, true);
 			}
 			break;
 		}
@@ -1349,6 +1358,7 @@ bool mdev_translate_ce_gpfifo(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch
 	scan_ops.stage_precopy_sys = mdev_ce_stage_sys_cb;
 	scan_ops.stage_precopy_va = mdev_ce_stage_va_cb;
 	scan_ops.stage_precopy_fill = mdev_ce_stage_fill_cb;
+	scan_ops.note_mmu_invalidate = mdev_ce_note_invalidate_cb;
 
 	cur = ch->last_gp_put;
 	{
@@ -1829,7 +1839,7 @@ void mdev_finish_ce_reconcile(struct vgpu_rs_mdev *m, u32 pending_claims)
 		 * and waking waiters so no waiter can submit against stale PTs! */
 		if (m->rel_fsm)
 			(void)vgpu_release_step(m->rel_fsm, VGPU_REL_OP_QUARANTINE, 0u);
-		m->teardown_quarantined = true;
+		WRITE_ONCE(m->teardown_quarantined, true);
 		m->mmu_flush_pending = true;
 		vgpu_fault_note_reconcile_quarantined();
 		pr_err("vgpu_rs[vm%u]: post-CE VAS reconciliation failed rc=%d — closing admission & quarantining\n",
@@ -2142,7 +2152,7 @@ void mdev_handle_shadow_ce_doorbell(struct vgpu_rs_mdev *m, u32 host_tok,
 				(void)vgpu_chan_submit_quarantine(&ch->submit);
 				if (m->rel_fsm)
 					(void)vgpu_release_step(m->rel_fsm, VGPU_REL_OP_QUARANTINE, 0u);
-				m->teardown_quarantined = true;
+				WRITE_ONCE(m->teardown_quarantined, true);
 				mutex_unlock(&m->chan_lock);
 				pr_err("vgpu_rs[vm%u]: shadow CE ring full timeout on ho=0x%x — quarantining\n",
 				       m->vm_id, ch->ho);
@@ -2195,6 +2205,7 @@ void mdev_handle_shadow_ce_doorbell(struct vgpu_rs_mdev *m, u32 host_tok,
 		scan_ops.stage_precopy_sys = mdev_ce_stage_sys_cb;
 		scan_ops.stage_precopy_va = mdev_ce_stage_va_cb;
 		scan_ops.stage_precopy_fill = mdev_ce_stage_fill_cb;
+		scan_ops.note_mmu_invalidate = mdev_ce_note_invalidate_cb;
 
 		/* ONE-COPY: emit optional 5-dword sticky host_sem restore prefix first
 		 * (charged to this reservation), then read each guest PB ONCE, validate &
@@ -2318,7 +2329,7 @@ void mdev_handle_shadow_ce_doorbell(struct vgpu_rs_mdev *m, u32 host_tok,
 				(void)vgpu_chan_submit_quarantine(&ch->submit);
 				if (m->rel_fsm)
 					(void)vgpu_release_step(m->rel_fsm, VGPU_REL_OP_QUARANTINE, 0u);
-				m->teardown_quarantined = true;
+				WRITE_ONCE(m->teardown_quarantined, true);
 				mutex_unlock(&m->chan_lock);
 				pr_err("vgpu_rs[vm%u]: shadow CE dirty owner seq=%llu did not retire — quarantining\n",
 				       m->vm_id, ch->ce_dirty_seq);
@@ -2559,7 +2570,7 @@ void mdev_handle_shadow_ce_doorbell(struct vgpu_rs_mdev *m, u32 host_tok,
 					mutex_lock(&m->chan_lock);
 					if (m->rel_fsm)
 						(void)vgpu_release_step(m->rel_fsm, VGPU_REL_OP_QUARANTINE, 0u);
-					m->teardown_quarantined = true;
+					WRITE_ONCE(m->teardown_quarantined, true);
 					mutex_unlock(&m->chan_lock);
 				}
 				if (hold_pending) {
@@ -2705,15 +2716,16 @@ void mdev_shadow_rescan_work_fn(struct work_struct *work)
 
 		if (do_rescan) {
 			bool sync_ok = true;
+			bool bar1_changed = false;
 
-			if (mdev_bar1_needs_sync(m) && mdev_sync_bar1_hw(m) != 0)
+			if (mdev_bar1_needs_sync(m) && mdev_sync_bar1_hw(m, &bar1_changed) != 0)
 				sync_ok = false;
 			if (sync_ok && READ_ONCE(m->ce_reconcile_pending) != 0u)
 				wait_event_timeout(m->reconcile_wq,
 						   READ_ONCE(m->ce_reconcile_pending) == 0u,
 						   msecs_to_jiffies(2000));
 			if (sync_ok) {
-				mdev_mark_bar1_mapped_pts_dirty(m);
+				mdev_bar1_maybe_mark(m, bar1_changed);
 				if (mdev_sync_all_vas(m) != 0)
 					sync_ok = false;
 			}

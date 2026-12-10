@@ -5,12 +5,29 @@
 
 #include "vgpu_rs_mdev_internal.h"
 #include "vgpu_rs_mdev_profiles.h"
+#include "vgpu_bar1_mark.h"
 
 static bool mdev_wait_or_run_pf_stop(struct vgpu_rs_dev *d);
 
 bool vgpu_gb202_bar1_ept = true;
 module_param_named(gb202_bar1_ept, vgpu_gb202_bar1_ept, bool, 0444);
 MODULE_PARM_DESC(gb202_bar1_ept, "Expose sparse [8M..248M) native ReBAR EPT BAR1 on GB202 (set 0 for fully trapped BAR1 fallback; default 1)");
+
+/* BAR1 PT dirty-marking policy.  Read with READ_ONCE everywhere so it can be
+ * switched at runtime (0644).  See vgpu_bar1_mark.h for the reason encoding. */
+int vgpu_bar1_pt_dirty_mode = VGPU_BAR1_MARK_MODE_ALWAYS; /* 2 */
+module_param_named(bar1_pt_dirty_mode, vgpu_bar1_pt_dirty_mode, int, 0644);
+MODULE_PARM_DESC(bar1_pt_dirty_mode,
+		 "BAR1 PT dirty-marking policy: 2=mark on every doorbell (current/default), "
+		 "1=event-driven (mark only on BAR1 mapping change / guest TLB-MMU invalidate / "
+		 "periodic safety net), 0=never mark on doorbell (diagnostic only, unsafe for correctness). "
+		 "Writable at runtime.");
+
+int vgpu_bar1_pt_dirty_period_us = 2000;
+module_param_named(bar1_pt_dirty_period_us, vgpu_bar1_pt_dirty_period_us, int, 0644);
+MODULE_PARM_DESC(bar1_pt_dirty_period_us,
+		 "Periodic safety-net window (microseconds) for bar1_pt_dirty_mode=1: if more than this "
+		 "elapsed since the last BAR1 PT mark, the next doorbell marks anyway. Default 2000.");
 
 static struct vgpu_rs_dev *g_mdev_parent_dev;
 /* -------------------------------------------------------------------------
@@ -364,7 +381,7 @@ static void mdev_unpin_all_locked(struct vgpu_rs_mdev *m)
 				bar1_wr_ok = false;
 		}
 		if (!bar1_wr_ok)
-			m->teardown_quarantined = true;
+			WRITE_ONCE(m->teardown_quarantined, true);
 	}
 	bitmap_zero(m->bar1_4k_bloom, 65536);
 	m->bar1_2m_cnt = 0;
@@ -380,11 +397,11 @@ static void mdev_unpin_all_locked(struct vgpu_rs_mdev *m)
 		if (st == VGPU_REL_STATE_PREEMPT_CONFIRMED) {
 			if (vgpu_release_step(m->rel_fsm, VGPU_REL_OP_MARK_LEAVES_CLEARED, 1) != VGPU_OK) {
 				(void)vgpu_release_step(m->rel_fsm, VGPU_REL_OP_QUARANTINE, 0u);
-				m->teardown_quarantined = true;
+				WRITE_ONCE(m->teardown_quarantined, true);
 			}
 		} else if (st < VGPU_REL_STATE_LEAVES_CLEARED || st == VGPU_REL_STATE_QUARANTINED) {
 			(void)vgpu_release_step(m->rel_fsm, VGPU_REL_OP_QUARANTINE, 0u);
-			m->teardown_quarantined = true;
+			WRITE_ONCE(m->teardown_quarantined, true);
 		}
 	}
 	{
@@ -398,17 +415,17 @@ static void mdev_unpin_all_locked(struct vgpu_rs_mdev *m)
 		(void)vgpu_bar1_sync_mark_revoked(&m->bar1_sync, inv_ok ? 1u : 0u);
 		spin_unlock_irqrestore(&m->bar1_sync_lock, bflags);
 		if (!inv_ok)
-			m->teardown_quarantined = true;
+			WRITE_ONCE(m->teardown_quarantined, true);
 		if (m->rel_fsm) {
 			if (vgpu_release_state(m->rel_fsm) == VGPU_REL_STATE_LEAVES_CLEARED) {
 				if (vgpu_release_step(m->rel_fsm, VGPU_REL_OP_CONFIRM_INVALIDATE,
 						      inv_ok ? 1u : 0u) != VGPU_OK)
-					m->teardown_quarantined = true;
+					WRITE_ONCE(m->teardown_quarantined, true);
 			}
 			if (vgpu_release_state(m->rel_fsm) == VGPU_REL_STATE_TLB_INVALIDATED) {
 				if (vgpu_release_step(m->rel_fsm, VGPU_REL_OP_CONFIRM_VAS_FREED,
 						      (!m->teardown_quarantined && inv_ok) ? 1u : 0u) != VGPU_OK)
-					m->teardown_quarantined = true;
+					WRITE_ONCE(m->teardown_quarantined, true);
 			}
 		}
 	}
@@ -515,7 +532,7 @@ static void mdev_unpin_all_locked(struct vgpu_rs_mdev *m)
 	if (m->rel_fsm && vgpu_release_state(m->rel_fsm) == VGPU_REL_STATE_VAS_FREED) {
 		if (vgpu_release_step(m->rel_fsm, VGPU_REL_OP_MARK_SYS_UNPINNED, 1) != VGPU_OK) {
 			(void)vgpu_release_step(m->rel_fsm, VGPU_REL_OP_QUARANTINE, 0u);
-			m->teardown_quarantined = true;
+			WRITE_ONCE(m->teardown_quarantined, true);
 		}
 	}
 }
@@ -805,7 +822,7 @@ bool mdev_quiesce_and_unpin(struct vgpu_rs_mdev *m, bool restart_session)
 		st = vgpu_release_state(m->rel_fsm);
 		if (st == VGPU_REL_STATE_QUARANTINED || m->teardown_quarantined) {
 			(void)vgpu_release_step(m->rel_fsm, VGPU_REL_OP_QUARANTINE, 0u);
-			m->teardown_quarantined = true;
+			WRITE_ONCE(m->teardown_quarantined, true);
 			mutex_unlock(&m->chan_lock);
 			return false;
 		}
@@ -821,11 +838,11 @@ bool mdev_quiesce_and_unpin(struct vgpu_rs_mdev *m, bool restart_session)
 		if (st == VGPU_REL_STATE_ACTIVE) {
 			if (vgpu_release_step(m->rel_fsm, VGPU_REL_OP_CLOSE_ADMISSION, 1u) != VGPU_OK) {
 				(void)vgpu_release_step(m->rel_fsm, VGPU_REL_OP_QUARANTINE, 0u);
-				m->teardown_quarantined = true;
+				WRITE_ONCE(m->teardown_quarantined, true);
 			}
 		} else if (st != VGPU_REL_STATE_ADMISSION_CLOSED) {
 			(void)vgpu_release_step(m->rel_fsm, VGPU_REL_OP_QUARANTINE, 0u);
-			m->teardown_quarantined = true;
+			WRITE_ONCE(m->teardown_quarantined, true);
 		}
 	}
 	mutex_unlock(&m->chan_lock);
@@ -843,7 +860,7 @@ bool mdev_quiesce_and_unpin(struct vgpu_rs_mdev *m, bool restart_session)
 			       m->vm_id, m->active_doorbells);
 			if (m->rel_fsm)
 				(void)vgpu_release_step(m->rel_fsm, VGPU_REL_OP_QUARANTINE, 0u);
-			m->teardown_quarantined = true;
+			WRITE_ONCE(m->teardown_quarantined, true);
 		}
 		mutex_unlock(&m->chan_lock);
 		if (still_active)
@@ -861,15 +878,15 @@ bool mdev_quiesce_and_unpin(struct vgpu_rs_mdev *m, bool restart_session)
 			if (vgpu_release_step(m->rel_fsm, VGPU_REL_OP_CONFIRM_PREEMPT,
 					      freed_ok ? 1u : 0u) != VGPU_OK || !freed_ok) {
 				(void)vgpu_release_step(m->rel_fsm, VGPU_REL_OP_QUARANTINE, 0u);
-				m->teardown_quarantined = true;
+				WRITE_ONCE(m->teardown_quarantined, true);
 			}
 		} else if (st < VGPU_REL_STATE_PREEMPT_CONFIRMED ||
 			   st == VGPU_REL_STATE_QUARANTINED) {
 			(void)vgpu_release_step(m->rel_fsm, VGPU_REL_OP_QUARANTINE, 0u);
-			m->teardown_quarantined = true;
+			WRITE_ONCE(m->teardown_quarantined, true);
 		}
 		if (vgpu_release_is_quarantined(m->rel_fsm) != 0u)
-			m->teardown_quarantined = true;
+			WRITE_ONCE(m->teardown_quarantined, true);
 	}
 	mdev_unpin_all_locked(m);
 	if (restart_session && !m->teardown_quarantined && m->rel_fsm &&
@@ -923,8 +940,8 @@ static void vgpu_vfio_release(struct vfio_device *vdev)
 	m->hmap = NULL;
 	kvfree(m->tmap);
 	m->tmap = NULL;
-	kvfree(m->rel_fsm);
-	m->rel_fsm = NULL;
+	kvfree(READ_ONCE(m->rel_fsm));
+	WRITE_ONCE(m->rel_fsm, NULL);
 	kvfree(m->fence_q);
 	m->fence_q = NULL;
 	kvfree(m->bar1_scratch);
@@ -1006,6 +1023,9 @@ static int vgpu_vfio_open(struct vfio_device *vdev)
 		(void)vgpu_bar1_sync_init(&m->bar1_sync);
 		(void)vgpu_bar1_sync_mark_dirty(&m->bar1_sync);
 		spin_unlock_irqrestore(&m->bar1_sync_lock, flags);
+		/* Reset BAR1 PT dirty-marking policy state for this open. */
+		WRITE_ONCE(m->bar1_pt_last_mark_ns, 0);
+		atomic_set(&m->bar1_pt_inval_seen, 0);
 		m->rpc_count = 0;
 		m->gsp_thread = kthread_run(vgpu_rs_gsp_thread, m,
 					    "vgpu_rs_vm%u", m->vm_id);
@@ -1018,6 +1038,9 @@ static int vgpu_vfio_open(struct vfio_device *vdev)
 		pr_info("vgpu_rs[vm%u]: VFIO open (slice=[0x%llx..0x%llx) %llu MiB)\n",
 			m->vm_id, m->slice.base, m->slice.base + m->slice.size,
 			m->slice.size >> 20);
+		pr_info("vgpu_rs[vm%u]: BAR1 PT dirty-marking mode=%d (0=never, 1=event-driven, 2=always) period_us=%d\n",
+			m->vm_id, READ_ONCE(vgpu_bar1_pt_dirty_mode),
+			READ_ONCE(vgpu_bar1_pt_dirty_period_us));
 	}
 	return 0;
 }
@@ -1053,7 +1076,7 @@ static bool mdev_revoke_vm_hw_mappings_locked(struct vgpu_rs_mdev *m,
 			bar1_wr_ok = false;
 	}
 	if (!bar1_wr_ok)
-		m->teardown_quarantined = true;
+		WRITE_ONCE(m->teardown_quarantined, true);
 
 	bitmap_zero(m->bar1_4k_bloom, 65536);
 	m->bar1_2m_cnt = 0;
@@ -1081,7 +1104,7 @@ static bool mdev_revoke_vm_hw_mappings_locked(struct vgpu_rs_mdev *m,
 	if (!flush_ok) {
 		if (m->rel_fsm)
 			(void)vgpu_release_step(m->rel_fsm, VGPU_REL_OP_QUARANTINE, 0u);
-		m->teardown_quarantined = true;
+		WRITE_ONCE(m->teardown_quarantined, true);
 	}
 	mdev_mark_pt_full_resync(m);
 
@@ -1256,7 +1279,7 @@ static bool mdev_revoke_unmapped_ptes_locked(struct vgpu_rs_mdev *m,
 	if (!flush_ok) {
 		if (m->rel_fsm)
 			(void)vgpu_release_step(m->rel_fsm, VGPU_REL_OP_QUARANTINE, 0u);
-		m->teardown_quarantined = true;
+		WRITE_ONCE(m->teardown_quarantined, true);
 	} else {
 		for (ci = 0; ci < ARRAY_SIZE(m->chans); ci++) {
 			if (m->chans[ci].active && m->chans[ci].shadow)
@@ -1293,7 +1316,7 @@ static enum vgpu_vm_iso_result mdev_isolate_vm_local(struct vgpu_rs_mdev *m)
 	}
 	if (m->rel_fsm)
 		(void)vgpu_release_step(m->rel_fsm, VGPU_REL_OP_QUARANTINE, 0u);
-	m->teardown_quarantined = true;
+	WRITE_ONCE(m->teardown_quarantined, true);
 	for (ci = 0; ci < ARRAY_SIZE(m->chans); ci++) {
 		if (m->chans[ci].pending_submit_seq != 0ULL)
 			m->chans[ci].pending_submit_canceled = true;
@@ -1614,7 +1637,7 @@ static void vgpu_vfio_close(struct vfio_device *vdev)
 			mutex_lock(&m->chan_lock);
 			if (m->rel_fsm)
 				(void)vgpu_release_step(m->rel_fsm, VGPU_REL_OP_QUARANTINE, 0u);
-			m->teardown_quarantined = true;
+			WRITE_ONCE(m->teardown_quarantined, true);
 			mutex_unlock(&m->chan_lock);
 		}
 		mdev_quiesce_and_unpin(m, false);
@@ -1629,7 +1652,7 @@ static void vgpu_vfio_close(struct vfio_device *vdev)
 		{
 			u64 db_p50_us = 0, db_p99_us = 0, db_max_us = 0;
 			vgpu_db_lat_percentiles_us(&m->prof_db_lat, &db_p50_us, &db_p99_us, &db_max_us);
-			pr_info("vgpu_rs[vm%u]: PROF bar1=%lld(%lldms) bar3=%lld(%lldms) pramin=%lld(%lldms) db=%lld(%lldms p50=%lluus p99=%lluus max=%lluus) vas_fast=%lld vas_slow=%lld(%lldms full=%lld) ce=%lld(%lldms) shadow=(bytes=%llu peak_pb_dw=%u peak_gpe=%u stalls=%llu max_ret=%zu) mmu=%lld(%lldms) lg_sys=%lld/%lld\n",
+			pr_info("vgpu_rs[vm%u]: PROF bar1=%lld(%lldms) bar3=%lld(%lldms) pramin=%lld(%lldms) db=%lld(%lldms p50=%lluus p99=%lluus max=%lluus) vas_fast=%lld vas_slow=%lld(%lldms full=%lld) ce=%lld(%lldms) shadow=(bytes=%llu peak_pb_dw=%u peak_gpe=%u stalls=%llu max_ret=%zu) mmu=%lld(%lldms) lg_sys=%lld/%lld bar1_marks=%lld (chg=%lld inv=%lld per=%lld alw=%lld)\n",
 				m->vm_id,
 				atomic64_read(&m->prof_bar1_ops), atomic64_read(&m->prof_bar1_ns) / 1000000LL,
 				atomic64_read(&m->prof_bar3_ops), atomic64_read(&m->prof_bar3_ns) / 1000000LL,
@@ -1644,7 +1667,12 @@ static void vgpu_vfio_close(struct vfio_device *vdev)
 				m->prof_shadow_peak_gpe, m->prof_shadow_stalls,
 				m->prof_shadow_max_retained_bytes,
 				atomic64_read(&m->prof_mmu_ops), atomic64_read(&m->prof_mmu_ns) / 1000000LL,
-				atomic64_read(&m->prof_large_sys_ok), atomic64_read(&m->prof_large_sys_fallback));
+				atomic64_read(&m->prof_large_sys_ok), atomic64_read(&m->prof_large_sys_fallback),
+				atomic64_read(&m->prof_bar1_marks),
+				atomic64_read(&m->prof_bar1_mark_change),
+				atomic64_read(&m->prof_bar1_mark_invalidate),
+				atomic64_read(&m->prof_bar1_mark_period),
+				atomic64_read(&m->prof_bar1_mark_always));
 		}
 		pr_info("vgpu_rs[vm%u]: VFIO close cleanly completed\n", m->vm_id);
 	}
@@ -2053,7 +2081,7 @@ static bool mdev_wait_or_run_pf_stop(struct vgpu_rs_dev *d)
 			mutex_lock(&sib->chan_lock);
 			if (sib->rel_fsm)
 				(void)vgpu_release_step(sib->rel_fsm, VGPU_REL_OP_QUARANTINE, 0u);
-			sib->teardown_quarantined = true;
+			WRITE_ONCE(sib->teardown_quarantined, true);
 			mutex_unlock(&sib->chan_lock);
 			if (cnt < ARRAY_SIZE(snap)) {
 				atomic_inc(&sib->drain_readers);
@@ -2416,7 +2444,7 @@ static void vgpu_vfio_dma_unmap(struct vfio_device *vdev, u64 iova, u64 length)
 
 			if (m->rel_fsm)
 				(void)vgpu_release_step(m->rel_fsm, VGPU_REL_OP_QUARANTINE, 0u);
-			m->teardown_quarantined = true;
+			WRITE_ONCE(m->teardown_quarantined, true);
 			mutex_unlock(&m->chan_lock);
 			roots_freed = guest_free_all_root_clients(m);
 			mutex_lock(&m->chan_lock);
@@ -2757,7 +2785,7 @@ static int vgpu_mdev_probe(struct mdev_device *mdev)
 	m->bar0_model = kvzalloc(vgpu_guest_bar0_storage_size(), GFP_KERNEL);
 	m->hmap = kvzalloc(vgpu_handlemap_storage_size(), GFP_KERNEL);
 	m->tmap = kvzalloc(vgpu_tokenmap_storage_size(), GFP_KERNEL);
-	m->rel_fsm = kvzalloc(vgpu_release_storage_size(), GFP_KERNEL);
+	WRITE_ONCE(m->rel_fsm, kvzalloc(vgpu_release_storage_size(), GFP_KERNEL));
 	m->fence_q = kvzalloc(vgpu_fence_queue_storage_size(), GFP_KERNEL);
 	m->bar1_scratch = kvzalloc(vgpu_bar1_scratch_size(), GFP_KERNEL);
 	m->vas_scratch = kvzalloc(vgpu_vas_scratch_size(), GFP_KERNEL);
@@ -2977,9 +3005,9 @@ static void vgpu_mdev_remove(struct mdev_device *mdev)
 		if (m->rel_fsm) {
 			if (vgpu_release_step(m->rel_fsm, VGPU_REL_OP_CONFIRM_SCRUB,
 					      (scrub_started && zrc == 0) ? 1u : 0u) != VGPU_OK)
-				m->teardown_quarantined = true;
+				WRITE_ONCE(m->teardown_quarantined, true);
 			if (vgpu_release_is_quarantined(m->rel_fsm) != 0u)
-				m->teardown_quarantined = true;
+				WRITE_ONCE(m->teardown_quarantined, true);
 		}
 		mutex_unlock(&m->chan_lock);
 		m->slice_valid = false;

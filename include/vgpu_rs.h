@@ -1062,17 +1062,19 @@ typedef uint32_t (*vgpu_ce_vram_zero_fn)(void *ctx, uint64_t h_pa, size_t len);
 typedef uint32_t (*vgpu_ce_stage_sys_fn)(void *ctx, uint64_t g_src_pa, uint64_t h_pa, size_t len);
 typedef uint32_t (*vgpu_ce_stage_va_fn)(void *ctx, uint64_t src_va, uint64_t h_pa, size_t len);
 typedef uint32_t (*vgpu_ce_stage_fill_fn)(void *ctx, uint8_t kind, uint32_t ca, uint32_t cb, uint64_t h_pa, size_t len);
+typedef uint32_t (*vgpu_ce_note_invalidate_fn)(void *ctx);
 
 struct vgpu_ce_scan_ops {
-    void                 *ctx;
-    vgpu_ce_pin_gpa_fn    pin_gpa;
-    vgpu_ce_wait_acq_fn   wait_acquire_sem;
-    vgpu_ce_walk_va_fn    walk_chan_va;
-    vgpu_ce_test_bloom_fn test_bloom;
-    vgpu_ce_vram_zero_fn  is_host_vram_zero;
-    vgpu_ce_stage_sys_fn  stage_precopy_sys;
-    vgpu_ce_stage_va_fn   stage_precopy_va;
-    vgpu_ce_stage_fill_fn stage_precopy_fill;
+    void                          *ctx;
+    vgpu_ce_pin_gpa_fn             pin_gpa;
+    vgpu_ce_wait_acq_fn            wait_acquire_sem;
+    vgpu_ce_walk_va_fn             walk_chan_va;
+    vgpu_ce_test_bloom_fn          test_bloom;
+    vgpu_ce_vram_zero_fn           is_host_vram_zero;
+    vgpu_ce_stage_sys_fn           stage_precopy_sys;
+    vgpu_ce_stage_va_fn            stage_precopy_va;
+    vgpu_ce_stage_fill_fn          stage_precopy_fill;
+    vgpu_ce_note_invalidate_fn     note_mmu_invalidate;
 };
 
 struct vgpu_ce_batch_summary {

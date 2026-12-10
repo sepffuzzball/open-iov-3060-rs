@@ -474,6 +474,13 @@ pub trait CeScanOps {
         h_pa: u64,
         len: usize,
     ) -> bool;
+
+    /// Observe a guest MMU TLB invalidation (NVC56F MEM_OP `MMU_TLB_INVALIDATE`
+    /// 0x09 / `TARGETED` 0x0a) emitted through a shadowed CE pushbuffer.  The
+    /// default is a no-op; the C shim (`CCeOps`) overrides this to latch the
+    /// event for the BAR1 PT dirty-marking policy.  Test/mock `CeScanOps`
+    /// impls are unaffected by the default.
+    fn note_mmu_invalidate(&mut self) {}
 }
 
 /// Pin a contiguous guest sysmem range `[g_pa, g_pa + span)`, requiring every
@@ -1192,6 +1199,7 @@ fn ce_handle_one_method<O: CeScanOps>(
                     // require Run-encoded MEM_OP_C & MEM_OP_D in the same PB,
                     // force PDB_ALL=1 and canonicalize TARGETED -> INVALIDATE.
                     0x09 | 0x0a => {
+                        ops.note_mmu_invalidate();
                         if st.is_shadowed {
                             let replay = (*mem_op_c >> 2) & 0x7u32;
                             let (Some(mp), Some(dp)) = (*mem_op_c_p, pos_opt) else {
