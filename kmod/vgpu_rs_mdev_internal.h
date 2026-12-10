@@ -176,6 +176,21 @@ struct vgpu_rs_mdev {
 	struct vgpu_slice_handle slice;
 	bool slice_valid;
 
+	/* Opt-in host-only linear BAR1 direct map of this VM's VRAM slice
+	 * (slice_direct_map module param).  slice_va is the ioremap_wc host CPU
+	 * window over [slice_map_va .. +slice.size) of physical BAR1; the PTEs
+	 * behind it map that VA back to [slice.base .. +slice.size) so slice
+	 * accesses bypass the 1 MiB PRAMIN BAR0 window moves.  Both are stable
+	 * for the mdev's whole active lifetime (set at create, cleared at remove). */
+	void __iomem *slice_va;
+	u64 slice_map_va;
+	bool had_direct_map;
+	bool slice_dm_quarantine; /* set if the direct-map revoke failed: quarantine the slice from reuse */
+	atomic64_t prof_direct_ops;
+	atomic64_t prof_direct_ns;
+	atomic64_t prof_pramin_rw_ops; /* fallback physical VRAM rw via PRAMIN window */
+	atomic64_t prof_pramin_rw_ns;
+
 	/* Pure-Rust GA102 guest BAR0 state machine */
 	struct vgpu_guest_bar0 *bar0_model;
 	spinlock_t bar0_lock;
@@ -834,6 +849,25 @@ void mdev_bar0_write(struct vgpu_rs_mdev *m, u32 off, const void *src, size_t co
 void mdev_bar_aperture_rw(struct vgpu_rs_mdev *m, bool is_bar1, u64 off,
 				 void *buf, size_t count, bool write,
 				 atomic64_t *ops_cnt, atomic64_t *ns_cnt);
+
+/* Opt-in host-only slice direct map (slice_direct_map).  See vgpu_rs_kmod.h
+ * for the per-parent VA pool and mdev_mmu.c for the implementation. */
+int vgpu_rs_vram_rw_m(struct vgpu_rs_mdev *m, u64 phys_fb_off,
+		     void *buf, size_t len, bool write);
+int mdev_dm_map_slice(struct vgpu_rs_mdev *m);
+/* Returns 0 on a clean revoke; <0 (and sets m->slice_dm_quarantine) if the
+ * MMU invalidation failed so the caller quarantines the slice instead of
+ * releasing its VA back to the pool. */
+int mdev_dm_unmap_slice(struct vgpu_rs_mdev *m);
+
+/* Self-test result: the direct-map self-test wrote a canary into a guest VRAM
+ * dword and then failed to restore the original (the restore write itself or
+ * its read-back verification failed), so the guest VRAM content is now
+ * untrusted.  The caller must revoke the mapping, quarantine the slice
+ * (m->slice_dm_quarantine) regardless of the revoke outcome, and unwind mdev
+ * creation rather than silently continue through the PRAMIN path. */
+#define VGPU_DM_ST_RESTORE_FAILED (-EUCLEAN)
+
 
 /* Small inline helpers shared across mdev translation units */
 /* Synchronized wrapper around Verus FbHeap in_slice (Astra #14: Rust &/&mut soundness) */

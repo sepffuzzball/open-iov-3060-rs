@@ -29,6 +29,14 @@ MODULE_PARM_DESC(bar1_pt_dirty_period_us,
 		 "Periodic safety-net window (microseconds) for bar1_pt_dirty_mode=1: if more than this "
 		 "elapsed since the last BAR1 PT mark, the next doorbell marks anyway. Default 2000.");
 
+static bool vgpu_slice_direct_map = false;
+module_param_named(slice_direct_map, vgpu_slice_direct_map, bool, 0644);
+MODULE_PARM_DESC(slice_direct_map,
+		 "Opt-in host-only linear BAR1 direct map of each VM's VRAM slice for slice-internal "
+		 "host VRAM accesses, bypassing the GPU-wide PRAMIN window moves in vgpu_rs_phys_vram_rw "
+		 "(trapped guest BAR3 semaphore polling bottleneck). Read at mdev create; affects only "
+		 "newly created mdevs. Default 0 (off).");
+
 static struct vgpu_rs_dev *g_mdev_parent_dev;
 /* -------------------------------------------------------------------------
  * mdev type definitions (1/2/4/8 GiB real VRAM slices, bounded by FbHeap)
@@ -1652,11 +1660,15 @@ static void vgpu_vfio_close(struct vfio_device *vdev)
 		{
 			u64 db_p50_us = 0, db_p99_us = 0, db_max_us = 0;
 			vgpu_db_lat_percentiles_us(&m->prof_db_lat, &db_p50_us, &db_p99_us, &db_max_us);
-			pr_info("vgpu_rs[vm%u]: PROF bar1=%lld(%lldms) bar3=%lld(%lldms) pramin=%lld(%lldms) db=%lld(%lldms p50=%lluus p99=%lluus max=%lluus) vas_fast=%lld vas_slow=%lld(%lldms full=%lld) ce=%lld(%lldms) shadow=(bytes=%llu peak_pb_dw=%u peak_gpe=%u stalls=%llu max_ret=%zu) mmu=%lld(%lldms) lg_sys=%lld/%lld bar1_marks=%lld (chg=%lld inv=%lld per=%lld alw=%lld)\n",
+			pr_info("vgpu_rs[vm%u]: PROF bar1=%lld(%lldms) bar3=%lld(%lldms) pramin=%lld(%lldms) direct_map=%s direct_rw=%lld(%lldms) pramin_rw=%lld(%lldms) win_moves=%lld db=%lld(%lldms p50=%lluus p99=%lluus max=%lluus) vas_fast=%lld vas_slow=%lld(%lldms full=%lld) ce=%lld(%lldms) shadow=(bytes=%llu peak_pb_dw=%u peak_gpe=%u stalls=%llu max_ret=%zu) mmu=%lld(%lldms) lg_sys=%lld/%lld bar1_marks=%lld (chg=%lld inv=%lld per=%lld alw=%lld)\n",
 				m->vm_id,
 				atomic64_read(&m->prof_bar1_ops), atomic64_read(&m->prof_bar1_ns) / 1000000LL,
 				atomic64_read(&m->prof_bar3_ops), atomic64_read(&m->prof_bar3_ns) / 1000000LL,
 				atomic64_read(&m->prof_pramin_ops), atomic64_read(&m->prof_pramin_ns) / 1000000LL,
+				m->had_direct_map ? "yes" : "no",
+				atomic64_read(&m->prof_direct_ops), atomic64_read(&m->prof_direct_ns) / 1000000LL,
+				atomic64_read(&m->prof_pramin_rw_ops), atomic64_read(&m->prof_pramin_rw_ns) / 1000000LL,
+				atomic64_read(&m->parent->pramin_window_moves),
 				atomic64_read(&m->prof_db_ops), atomic64_read(&m->prof_db_ns) / 1000000LL,
 				db_p50_us, db_p99_us, db_max_us,
 				atomic64_read(&m->prof_vas_fast),
@@ -2864,6 +2876,22 @@ static int vgpu_mdev_probe(struct mdev_device *mdev)
 	(void)vgpu_release_init(m->rel_fsm, m->vm_id, m->generation,
 				m->slice.base, m->slice.size);
 
+	/* Opt-in host-only linear BAR1 direct map of this VM's slice: allocated
+	 * now (after the slice is leased, before the guest touches it).  On a
+	 * recoverable failure the mdev still works through PRAMIN
+	 * (mdev_dm_map_slice logs why), but a self-test restore failure leaves the
+	 * guest dword untrusted, so mdev creation must unwind (quarantine) rather
+	 * than continue via PRAMIN. */
+	if (vgpu_slice_direct_map) {
+		int dmrc = mdev_dm_map_slice(m);
+		if (dmrc == VGPU_DM_ST_RESTORE_FAILED) {
+			pr_err("vgpu_rs[vm%u]: slice direct map self-test restore failed - unwinding mdev creation\n",
+			       m->vm_id);
+			rc = -EIO;
+			goto err_slice;
+		}
+	}
+
 	rc = vgpu_guest_bar0_init_profile(m->bar0_model, m->slice.size, d->chip.profile_id);
 	if (rc != VGPU_OK)
 		goto err_slice;
@@ -2906,9 +2934,17 @@ static int vgpu_mdev_probe(struct mdev_device *mdev)
 	return 0;
 
 err_slice:
+	/* Tear down the opt-in host-only slice direct map before the slice's VRAM
+	 * is released so no BAR1 window outlives the slice lease on this failure
+	 * path (mirrors vgpu_mdev_remove).  A failed revoke leaves a stale PD1/leaf
+	 * mapping and a BAR1 VA still reserved (never reused), so the slice must be
+	 * quarantined rather than handed back to another mdev. */
+	if (mdev_dm_unmap_slice(m) != 0)
+		m->slice_dm_quarantine = true;
 	if (m->slice_valid) {
 		mutex_lock(&d->heap_lock);
-		vgpu_fbheap_release_slice(d->fbheap, &m->slice, 1);
+		vgpu_fbheap_release_slice(d->fbheap, &m->slice,
+					   m->slice_dm_quarantine ? 0 : 1);
 		mutex_unlock(&d->heap_lock);
 		m->slice_valid = false;
 	}
@@ -2959,6 +2995,13 @@ static void vgpu_mdev_remove(struct mdev_device *mdev)
 	mdev_quiesce_and_unpin(m, false);
 	mdev_clear_irqs(m);
 
+	/* Tear down the opt-in host-only slice direct map BEFORE the slice's VRAM is
+	 * scrubbed/freed so no stale BAR1 window outlives the slice lease.  A failed
+	 * revoke leaves the BAR1 VA reserved and a stale PD1/leaf mapping, so the
+	 * slice must be quarantined rather than reused by another mdev. */
+	if (mdev_dm_unmap_slice(m) != 0)
+		m->slice_dm_quarantine = true;
+
 	if (m->slice_valid && d->fbheap) {
 		u32 first_blk = (u32)(m->slice.base >> 21);
 		u32 blk_cnt = (u32)(m->slice.size >> 21);
@@ -2970,7 +3013,8 @@ static void vgpu_mdev_remove(struct mdev_device *mdev)
 
 		mutex_lock(&m->chan_lock);
 		quar = m->teardown_quarantined ||
-		       (m->rel_fsm && vgpu_release_is_quarantined(m->rel_fsm) != 0u);
+		       (m->rel_fsm && vgpu_release_is_quarantined(m->rel_fsm) != 0u) ||
+		       m->slice_dm_quarantine;
 		mutex_unlock(&m->chan_lock);
 
 		mutex_lock(&d->heap_lock);

@@ -927,6 +927,7 @@ int vgpu_rs_phys_vram_rw(struct vgpu_rs_dev *d, u64 phys_fb_off,
 			}
 			d->pramin_win_cur = reg_val;
 			d->pramin_win_valid = true;
+			atomic64_inc(&d->pramin_window_moves);
 		}
 
 		while (remain > 0) {
@@ -2495,6 +2496,19 @@ static void cleanup_dev(struct vgpu_rs_dev *d)
 		return;
 	vgpu_rs_mdev_exit(d);
 	run_teardown_if_needed(d);
+	/* If the BAR1 direct-map pool teardown could not clear its PD1 claims or
+	 * invalidate the MMU, mdev_dm_pool_fini deliberately retained the bitmap and
+	 * pool metadata (it never frees on failure) and latched bar1_dm_fini_failed,
+	 * so the PD1 base/count state must survive for a later reset.  Mirror the
+	 * GSP-teardown fail-safe (boot_leaked) exactly: log, then follow the same
+	 * handoff behavior (skip pci_disable_device / power unlock / golden-DMA
+	 * release) so the GPU is left for a full reset before reuse.  This must be
+	 * evaluated AFTER vgpu_rs_mdev_exit() (which runs vgpu_hw_bar1_fini() ->
+	 * mdev_dm_pool_fini()) and run_teardown_if_needed(). */
+	if (d->bar1_dm_fini_failed) {
+		pr_err("vgpu_rs: BAR1 direct-map teardown failed - retaining device state; GPU needs reset before reuse\n");
+		d->boot_leaked = true;
+	}
 	/* Dispose PF-owned golden capture DMA ONLY after GSP teardown or emergency PF
 	 * stop confirms hardware is halted; retain quarantined DMA if either failed
 	 * so live firmware can never DMA into freed host pages (Astra R4/R10 #11). */
@@ -2564,6 +2578,8 @@ static int __init vgpu_rs_init(void)
 	mutex_init(&d->heap_lock);
 	mutex_init(&d->mmu_inv_lock);
 	spin_lock_init(&d->pramin_lock);
+	mutex_init(&d->bar1_dm_lock);
+	atomic64_set(&d->pramin_window_moves, 0);
 
 	d->pdev = pci_get_domain_bus_and_slot(dom, bus, PCI_DEVFN(dev, fn));
 	if (!d->pdev) {

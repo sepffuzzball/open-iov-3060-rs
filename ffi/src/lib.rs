@@ -45,6 +45,9 @@ pub use tcb_ffi::*;
 #[cfg(kani)]
 mod kani_proofs;
 
+#[cfg(test)]
+mod direct_map_tests;
+
 // ---------------------------------------------------------------------------
 // Error codes (Linux negative errno compatible)
 // ---------------------------------------------------------------------------

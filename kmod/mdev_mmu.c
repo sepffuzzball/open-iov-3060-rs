@@ -4,6 +4,7 @@
  */
 
 #include "vgpu_rs_mdev_internal.h"
+#include "vgpu_dm.h"
 
 /* -------------------------------------------------------------------------
  * Verus-verified GA102 GMMU v2 5-level VAS mirror (guest PDB -> host DMA PDB)
@@ -1134,8 +1135,8 @@ static int mdev_sync_chan_vas(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch
 		if (!ch->inst_is_sys &&
 		    mdev_fbheap_in_slice(d, &m->slice, m->slice.base + ch->inst_base + 0x200u, 8)) {
 			if (need_install) {
-				if (vgpu_rs_phys_vram_rw(d, m->slice.base + ch->inst_base + 0x200u,
-							 new_pdb, 8, true) != 0) {
+				if (vgpu_rs_vram_rw_m(m, m->slice.base + ch->inst_base + 0x200u,
+						 new_pdb, 8, true) != 0) {
 					mutex_unlock(&m->pt_lock);
 					return -EIO;
 				}
@@ -1741,7 +1742,7 @@ int mdev_guest_mem_rw(struct vgpu_rs_mdev *m, u64 pa, bool is_sys,
 						}
 						spin_unlock_irqrestore(&m->pdb_lock, pflags);
 						if (!blocked) {
-							int vrc = vgpu_rs_phys_vram_rw(d, m->slice.base + cur,
+							int vrc = vgpu_rs_vram_rw_m(m, m->slice.base + cur,
 										       (u8 *)buf + off, 1, true);
 							if (vrc != 0) {
 								wr_err = vrc;
@@ -1751,7 +1752,7 @@ int mdev_guest_mem_rw(struct vgpu_rs_mdev *m, u64 pa, bool is_sys,
 						off++;
 					}
 				} else {
-					wr_err = vgpu_rs_phys_vram_rw(d, m->slice.base + pa, buf, len, true);
+					wr_err = vgpu_rs_vram_rw_m(m, m->slice.base + pa, buf, len, true);
 				}
 				/* Always conservatively mark dirty across the attempted write range
 				 * EVEN on partial write error so any written prefix cannot escape
@@ -1796,7 +1797,7 @@ int mdev_guest_mem_rw(struct vgpu_rs_mdev *m, u64 pa, bool is_sys,
 		} else {
 			bool single_pg = (len <= 4096u &&
 					  (((pa ^ (pa + len - 1ULL)) & ~0xfffULL) == 0ULL));
-			int vrc = vgpu_rs_phys_vram_rw(d, m->slice.base + pa, buf, len, false);
+			int vrc = vgpu_rs_vram_rw_m(m, m->slice.base + pa, buf, len, false);
 			if (vrc != 0)
 				return vrc;
 			spin_lock_irqsave(&m->pdb_lock, pflags);
@@ -1822,7 +1823,7 @@ int mdev_guest_mem_rw(struct vgpu_rs_mdev *m, u64 pa, bool is_sys,
 			return 0;
 		}
 	}
-	return vgpu_rs_phys_vram_rw(d, m->slice.base + pa, buf, len, write);
+	return vgpu_rs_vram_rw_m(m, m->slice.base + pa, buf, len, write);
 }
 
 struct vgpu_gmmu_walk_cb_ctx {
@@ -2081,6 +2082,8 @@ u64 mdev_ensure_bar1_pd3e(struct vgpu_rs_mdev *m)
  *   providing up to 24 x 256 MiB full-BAR1 EPT slots in [512 MiB..6.5 GiB)
  *   while leaving GSP-RM's PD1[0] ([0..512 MiB)) 100% untouched.
  * - Legacy 256 MiB fallback: 3 x 64 MiB EPT slots inside GSP-RM PD0[32..127]. */
+static void mdev_dm_pool_fini(struct vgpu_rs_dev *d);
+
 void vgpu_hw_bar1_fini(struct vgpu_rs_dev *d)
 {
 	if (!d)
@@ -2108,14 +2111,24 @@ void vgpu_hw_bar1_fini(struct vgpu_rs_dev *d)
 			(void)mdev_flush_phys_mmu(d);
 		}
 	}
-	d->bar1_hw_ready = false;
-	d->bar1_rebar_mode = false;
-	d->bar1_vram_pd1_pa = 0;
-	d->bar1_vram_pd0_pa = 0;
-	d->bar1_pd1_count = 0;
-	d->bar1_max_slots = 0;
-	d->bar1_pd0_slots = 0;
-	d->bar1_mmap_size = 0;
+	/* Tear down the slice direct-map pool while the PD1 base/count metadata
+	 * (bar1_vram_pd1_pa, bar1_pd1_count) is still valid, so the previously
+	 * wired high PD1 entries can be cleared to their real parent address. */
+	mdev_dm_pool_fini(d);
+	/* Reset the BAR1 PT metadata only when the direct-map teardown succeeded.
+	 * On a failed clear/flush (bar1_dm_fini_failed) leave the state as-is so we
+	 * never program writes using a zeroed PD1 base/count; the device needs a
+	 * reset. */
+	if (!d->bar1_dm_fini_failed) {
+		d->bar1_hw_ready = false;
+		d->bar1_rebar_mode = false;
+		d->bar1_vram_pd1_pa = 0;
+		d->bar1_vram_pd0_pa = 0;
+		d->bar1_pd1_count = 0;
+		d->bar1_max_slots = 0;
+		d->bar1_pd0_slots = 0;
+		d->bar1_mmap_size = 0;
+	}
 }
 
 static bool vgpu_hw_bar1_selftest_slot(struct vgpu_rs_dev *d, u64 pd0_entry_pa,
@@ -2221,6 +2234,717 @@ static bool vgpu_hw_bar1_selftest_slot(struct vgpu_rs_dev *d, u64 pd0_entry_pa,
 		}
 	}
 	return got4k == 0xfeedfaceu && back4k == 0x87654321u;
+}
+
+/* -------------------------------------------------------------------------
+ * Opt-in host-only slice direct map (slice_direct_map = 1).
+ *
+ * Physical native-ReBAR BAR1 above the EPT slot region (see
+ * vgpu_bar1_layout_v1 / vgpu_bar1_slot_hw_offset in core/src/bar1_rebar.rs) is
+ * free host VA.  We carve the slice's VRAM out of it with a per-parent
+ * first-fit bitmap allocator (2 MiB units), wire host-only PD1 entries (never
+ * PD1[0], which is GSP-RM's) and 2 MiB leaves so an ioremap_wc window of
+ * [va, va+slice.size) maps linear back onto the VRAM slice.  Slice-internal
+ * host accesses then go through that window instead of the 1 MiB PRAMIN BAR0
+ * window moves in vgpu_rs_phys_vram_rw (governed by m->slice_va).
+ *
+ * All pooling/PD1/leaf state below is guarded by d->bar1_dm_lock, which is a
+ * process-context mutex: every caller (mdev create/remove, vgpu_hw_bar1_init /
+ * fini, and the map/revoke paths) is sleepable, and we never hold IRQs off
+ * while programming leaves.  The pool itself is built LAZILY on the first slice
+ * map (never at module load or mdev create), so with slice_direct_map=0 no
+ * bitmap is allocated and no PD1 read / PRAMIN access ever happens; the pool
+ * teardown is likewise a no-op when the pool was never used.  PD1/leaf VRAM
+ * writes go through vgpu_rs_phys_vram_rw and their returns are always checked;
+ * an MMU invalidation (mdev_flush_phys_mmu) must succeed before an ioremap is
+ * used or before a revoke is considered clean.  A failed revoke keeps the BAR1
+ * VA reserved (never reused) and quarantines the VRAM slice from reuse; a
+ * failed restore in the self-test quarantines the slice and unwinds mdev
+ * creation because the guest dword is now untrusted.
+ * ------------------------------------------------------------------------- */
+
+/* Number of extra PD1 entries we can back with fresh host PD0 pages before
+ * running into the scratch region (the PD0-page budget). */
+static u32 mdev_dm_high_pd1_budget(const struct vgpu_rs_dev *d)
+{
+	u64 base_off = d->bar1_layout.pd0_pool_off +
+		       (u64)d->bar1_pd1_count * 4096ULL;
+	u64 scratch_off = d->bar1_layout.scratch_off;
+
+	if (scratch_off <= base_off)
+		return 0;
+	return (u32)((scratch_off - base_off) / 4096ULL);
+}
+
+/* Per-entry PD1 clear and MMU flush callbacks for vgpu_dm_fini_clear_high.
+ * The ctx is the parent vgpu_rs_dev; bar1_vram_pd1_pa / bar1_pd1_count are
+ * still valid (fini is invoked before vgpu_hw_bar1_fini zeroes them). */
+static int dm_fini_pd1_write(void *ctx, uint32_t pd1_idx, uint64_t val,
+			     uint32_t bar1_pd1_count)
+{
+	struct vgpu_rs_dev *d = ctx;
+
+	(void)bar1_pd1_count;
+	return vgpu_rs_phys_vram_rw(d, d->bar1_vram_pd1_pa + (u64)pd1_idx * 8ULL,
+				    &val, 8, true);
+}
+
+static int dm_fini_flush(void *ctx)
+{
+	return mdev_flush_phys_mmu((struct vgpu_rs_dev *)ctx);
+}
+
+/* Free the whole per-parent VA pool state (module unload / teardown).  Clears
+ * every claimed high PD1 entry back to zero (single qword each) while the PD1
+ * base/count metadata is still valid, invalidates, and only THEN discards the
+ * bitmap and resets the pool metadata.  On any clear/flush failure the state is
+ * KEPT as-is and bar1_dm_fini_failed is latched, so the device needs a reset
+ * and the PD1 base/count metadata is never reset by the caller. */
+static void mdev_dm_pool_fini(struct vgpu_rs_dev *d)
+{
+	uint32_t fail_idx = 0;
+	int rc;
+
+	if (!d->bar1_dm_init_done) {
+		/* Lazy-init no-op: the pool was never used, so nothing was wired
+		 * and there is no PD1 state to clear. */
+		kfree(d->bar1_dm_bitmap);
+		d->bar1_dm_bitmap = NULL;
+		d->bar1_dm_fini_failed = false;
+		return;
+	}
+
+	rc = vgpu_dm_fini_clear_high(d->bar1_pd1_count, d->bar1_dm_high_pd1_count,
+				     dm_fini_pd1_write, dm_fini_flush, d, &fail_idx);
+	if (!vgpu_dm_fini_reset_metadata(rc)) {
+		pr_err("vgpu_rs: slice direct map pool teardown: PD1 clear/flush FAILED (rc=%d, first failed pd1 idx=%u) - device needs a reset\n",
+			rc, fail_idx);
+		/* Keep the bitmap and all pool metadata; leave the PD1 base/count
+		 * (bar1_vram_pd1_pa, bar1_pd1_count) untouched by the caller. */
+		d->bar1_dm_fini_failed = true;
+		return;
+	}
+
+	d->bar1_dm_fini_failed = false;
+	kfree(d->bar1_dm_bitmap);
+	d->bar1_dm_bitmap = NULL;
+	d->bar1_dm_init_done = false;
+	d->bar1_dm_pool_start = 0;
+	d->bar1_dm_pool_len = 0;
+	d->bar1_dm_pd0_base_pa = 0;
+	d->bar1_dm_high_pd1_count = 0;
+	d->bar1_dm_nbits = 0;
+	d->bar1_dm_free_units = 0;
+}
+
+/* Compute and install the host-direct VA pool for a native-ReBAR BAR1.  The
+ * pool is [slot_region_end .. bar1_phys_len), capped so it never needs more
+ * host PD0 pages than the PT-pool budget allows, and never overlaps PD1[0]
+ * (GSP-RM) or any guest EPT slot window.  Every PD1 index the pool will claim
+ * is probed first and must be zero (fail closed); the bitmap is pre-allocated
+ * here so that freeing never allocates.
+ *
+ * Ownership assumption: vgpu_rs owns PD1[1..31] (see core/src/bar1_rebar.rs);
+ * the GSP-RM host client uses PD1[0] only.  Every claim below is verified zero
+ * before it is used, and the pool is kept strictly above the EPT slot region.
+ *
+ * Caller must hold d->bar1_dm_lock.  This is LAZY: it is only invoked on the
+ * first slice map, never at module load or mdev create, so with
+ * slice_direct_map=0 no bitmap is allocated and no PD1/PRAMIN access happens. */
+static void mdev_dm_pool_init_locked(struct vgpu_rs_dev *d)
+{
+	u64 slot_end, pool_start, pool_len, max_pool_end;
+	u64 base_off, scratch_off, pd0_base;
+	u32 avail_pages, last_pool_idx, need_pages, i;
+	unsigned long words;
+	unsigned long *bitmap;
+	u32 nbits;
+
+	if (!d->bar1_hw_ready || !d->bar1_rebar_mode)
+		return;
+	slot_end = d->bar1_layout.gsp_reserved_bytes +
+		   (u64)d->bar1_layout.max_slots * d->bar1_layout.mmap_size_per_vm;
+	pool_start = slot_end;
+	/* 2 MiB-align both ends: the slot region ends on a PD1 boundary so
+	 * pool_start is already aligned; round pool_len down later. */
+	pool_start = (pool_start + (VGPU_DM_ALIGN - 1)) & ~(VGPU_DM_ALIGN - 1);
+
+	/* Geometry gate: the direct map is only supported on a 16 GiB native
+	 * ReBAR BAR1 whose 24 x 256 MiB EPT slot region ends exactly at
+	 * 0x1a0000000 (slot_end), with the pool start matching.  Anything else
+	 * (4 GiB / 8 GiB fallback, legacy, a different slot geometry) leaves the
+	 * feature unavailable and every slice falls back to PRAMIN. */
+	if (d->bar1_phys_len != (16ULL << 30) ||
+	    slot_end > d->bar1_phys_len ||
+	    pool_start != 0x1a0000000ULL) {
+		pr_info("vgpu_rs: slice direct map unsupported geometry (phys_len=0x%llx slot_end=0x%llx pool_start=0x%llx) - using PRAMIN\n",
+			(u64)d->bar1_phys_len, slot_end, pool_start);
+		return;
+	}
+
+	pool_len = d->bar1_phys_len - slot_end;
+	pool_len = (pool_len / VGPU_DM_ALIGN) * VGPU_DM_ALIGN;
+	if (!pool_len)
+		return;
+
+	/* Cap the pool to the PD0-page budget: the pool may only span PD1
+	 * indices we can back with fresh host PD0 pages below the scratch region. */
+	avail_pages = mdev_dm_high_pd1_budget(d);
+	if (!avail_pages) {
+		pr_info("vgpu_rs: slice direct map unsupported geometry (no PD0-page budget below scratch) - using PRAMIN\n");
+		return;
+	}
+	max_pool_end = ((u64)(d->bar1_pd1_count + avail_pages) + 1ULL) << 29;
+	if (pool_start >= max_pool_end) {
+		pr_info("vgpu_rs: slice direct map unsupported geometry (pool start 0x%llx beyond PD0 budget end 0x%llx) - using PRAMIN\n",
+			pool_start, max_pool_end);
+		return;
+	}
+	if (pool_start + pool_len > max_pool_end)
+		pool_len = max_pool_end - pool_start;
+	pool_len = (pool_len / VGPU_DM_ALIGN) * VGPU_DM_ALIGN;
+	if (!pool_len)
+		return;
+
+	/* Fresh host PD0 pages for high PD1 entries start right past the ones
+	 * vgpu_hw_bar1_init wired for PD1[1..bar1_pd1_count]. */
+	pd0_base = d->bar1_vram_pd0_pa + (u64)d->bar1_pd1_count * 4096ULL;
+	last_pool_idx = (u32)((pool_start + pool_len - 1ULL) >> 29);
+	need_pages = (last_pool_idx > d->bar1_pd1_count) ?
+		     (last_pool_idx - d->bar1_pd1_count) : 0u;
+	base_off = d->bar1_layout.pd0_pool_off +
+		   (u64)d->bar1_pd1_count * 4096ULL;
+	scratch_off = d->bar1_layout.scratch_off;
+	/* Isolation/BUG_ON-free assert: the high PD0 pages must not reach scratch. */
+	if (base_off + (u64)need_pages * 4096ULL > scratch_off) {
+		pr_info("vgpu_rs: slice direct map unsupported geometry (PD0 budget: need %u pages, free %lu KiB) - using PRAMIN\n",
+			need_pages, (unsigned long)((scratch_off - base_off) >> 10));
+		return;
+	}
+
+	/* Probe & require zero on every PD1 index the pool will claim. */
+	for (i = d->bar1_pd1_count + 1u; i <= last_pool_idx; i++) {
+		u64 val = 0ULL;
+		if (vgpu_rs_phys_vram_rw(d, d->bar1_vram_pd1_pa + (u64)i * 8ULL,
+					 &val, 8, false) != 0) {
+			pr_warn("vgpu_rs: slice direct map PD1 probe FAILED (idx %u) - using PRAMIN\n",
+				i);
+			return;
+		}
+		if (val != 0ULL) {
+			pr_warn("vgpu_rs: slice direct map PD1[%u] busy (0x%llx) - using PRAMIN\n",
+				i, val);
+			return;
+		}
+	}
+
+	nbits = (u32)(pool_len >> 21);
+	words = vgpu_dm_bitmap_words(nbits);
+	bitmap = kcalloc(words, sizeof(unsigned long), GFP_KERNEL);
+	if (!bitmap)
+		return;
+
+	d->bar1_dm_bitmap = bitmap;
+	d->bar1_dm_nbits = nbits;
+	d->bar1_dm_free_units = nbits;
+	d->bar1_dm_pd0_base_pa = pd0_base;
+	d->bar1_dm_pool_start = pool_start;
+	d->bar1_dm_pool_len = pool_len;
+	d->bar1_dm_high_pd1_count = 0;
+	d->bar1_dm_init_done = true;
+	d->bar1_dm_fini_failed = false;
+	pr_info("vgpu_rs: slice direct map VA pool [0x%llx..0x%llx) (%llu MiB, up to %u PD1 entries) at %llu GiB BAR1 (slot region ends 0x%llx)\n",
+		pool_start, pool_start + pool_len, pool_len >> 20,
+		last_pool_idx - d->bar1_pd1_count,
+		(u64)d->bar1_phys_len >> 30, slot_end);
+}
+
+/* First-fit 2 MiB-unit VA allocation.  Returns -ENOSPC if no free run is large
+ * enough.  Caller holds bar1_dm_lock. */
+static int mdev_dm_va_alloc_locked(struct vgpu_rs_dev *d, u64 size, u64 *va_out)
+{
+	u64 need, unit_idx;
+	unsigned long unit;
+	int rc = 0;
+
+	if (!d->bar1_dm_init_done || !d->bar1_dm_bitmap)
+		return -ENOSPC;
+	need = vgpu_dm_units(size);
+	if (!need)
+		need = 1;
+
+	unit = vgpu_dm_bitmap_alloc(d->bar1_dm_bitmap, d->bar1_dm_nbits, need);
+	if (unit == (unsigned long)-1) {
+		rc = -ENOSPC;
+	} else {
+		for (unit_idx = 0; unit_idx < need; unit_idx++)
+			vgpu_dm_bit_set(d->bar1_dm_bitmap, unit + unit_idx);
+		d->bar1_dm_free_units -= (u32)need;
+		*va_out = vgpu_dm_unit_va(d->bar1_dm_pool_start, unit);
+	}
+	return rc;
+}
+
+/* Return a VA range to the pool.  Caller holds bar1_dm_lock.  Frees never
+ * allocate: it only clears bits in the pre-allocated bitmap.  Counting is
+ * guarded so a double-free cannot skew the free-byte totals (the audit requires
+ * accurate free-total reads). */
+static void mdev_dm_va_free_locked(struct vgpu_rs_dev *d, u64 va, u64 size)
+{
+	u64 need, unit, i;
+	u32 actual = 0;
+
+	if (!d->bar1_dm_init_done || !d->bar1_dm_bitmap || !size)
+		return;
+	need = vgpu_dm_units(size);
+	if (!need)
+		need = 1;
+	unit = (va - d->bar1_dm_pool_start) >> 21;
+	if (unit + need > (u64)d->bar1_dm_nbits)
+		return;
+	for (i = 0; i < need; i++) {
+		if (vgpu_dm_bit_test(d->bar1_dm_bitmap, unit + i)) {
+			vgpu_dm_bit_clear(d->bar1_dm_bitmap, unit + i);
+			actual++;
+		}
+	}
+	d->bar1_dm_free_units += actual;
+}
+
+/* Isolate-check that a VA range never touches PD1[0] or any EPT slot window. */
+static bool mdev_dm_va_range_isolated(const struct vgpu_rs_dev *d, u64 va, u64 size)
+{
+	u64 slot_end = d->bar1_layout.gsp_reserved_bytes +
+		       (u64)d->bar1_layout.max_slots * d->bar1_layout.mmap_size_per_vm;
+
+	if (size == 0 || va >= d->bar1_phys_len || va + size > d->bar1_phys_len)
+		return false;
+	/* Never inside GSP-RM PD1[0] ([0 .. gsp_reserved_bytes)). */
+	if (va < d->bar1_layout.gsp_reserved_bytes)
+		return false;
+	/* Never inside a guest EPT slot window ([gsp .. slot_end)). */
+	if (va < slot_end)
+		return false;
+	return true;
+}
+
+/* Wire any host-only PD1 entries needed to cover [va, va+size) so that the
+ * leaf writes land in PD0 pages whose PD1 entries are live.  High PD1 entries
+ * (index > bar1_pd1_count) are wired strictly increasing from
+ * bar1_pd1_count+1, each with a fresh host PD0 page from the pool.  Before
+ * claiming a high entry it is read back and must be zero (fail closed).
+ * Never touches PD1[0] and never writes past an entry's 8 bytes.
+ * Must be called under bar1_dm_lock. */
+static int mdev_dm_pd1_ensure_locked(struct vgpu_rs_dev *d, u64 va, u64 size)
+{
+	u32 first_pd1 = vgpu_dm_pd1_index(va);
+	u32 last_pd1 = vgpu_dm_pd1_index(va + size - 1ULL);
+	u32 idx;
+
+	if (size == 0 || last_pd1 < first_pd1)
+		return -EINVAL;
+	for (idx = first_pd1; idx <= last_pd1; idx++) {
+		if (idx == 0)
+			return -EINVAL; /* GSP-RM PD1[0], never ours */
+		if (idx <= d->bar1_pd1_count)
+			continue; /* already wired by vgpu_hw_bar1_init */
+		/* High entry: wire every index from current high+1 up to idx so the
+		 * PD0 page PA math in mdev_dm_pd0_pa stays consistent. */
+		while (d->bar1_pd1_count + d->bar1_dm_high_pd1_count + 1u <= idx) {
+			u32 hi = d->bar1_pd1_count + d->bar1_dm_high_pd1_count + 1u;
+			u64 pd0_pa = d->bar1_dm_pd0_base_pa +
+				     (u64)d->bar1_dm_high_pd1_count * 4096ULL;
+			u64 entry_off = vgpu_dm_pd1_entry_off((u64)hi << 29);
+			u64 pde, val = 0ULL;
+
+			/* Fail closed: the entry must be zero before we claim it. */
+			if (vgpu_rs_phys_vram_rw(d, d->bar1_vram_pd1_pa + entry_off,
+						 &val, 8, false) != 0 || val != 0ULL)
+				return -EIO;
+			/* PD0 page must be zero except where leaves are written. */
+			if (vgpu_rs_phys_vram_zero(d, pd0_pa, 4096ULL) != 0)
+				return -EIO;
+			pde = dev_is_v3(d)
+				? vgpu_gmmu_encode_vram_pde4k_v3(pd0_pa)
+				: (((pd0_pa >> 4) & 0x000fffffffffff00ULL) | 0x02ULL);
+			/* ONE 8-byte PD1 entry only - never clobber PD1[hi+1]. */
+			if (vgpu_rs_phys_vram_rw(d, d->bar1_vram_pd1_pa + entry_off,
+						 &pde, 8, true) != 0)
+				return -EIO;
+			d->bar1_dm_high_pd1_count++;
+		}
+	}
+	return 0;
+}
+
+/* Resolve the host-only PD0 page PA for a wired PD1 index.  Only valid for an
+ * index already wired (see mdev_dm_pd1_ensure_locked). */
+static u64 mdev_dm_pd0_pa(const struct vgpu_rs_dev *d, u32 pd1_idx)
+{
+	if (pd1_idx >= VGPU_MDEV_BAR1_REBAR_PD1_BASE && pd1_idx <= d->bar1_pd1_count)
+		return d->bar1_vram_pd0_pa +
+		       (u64)(pd1_idx - VGPU_MDEV_BAR1_REBAR_PD1_BASE) * 4096ULL;
+	return d->bar1_dm_pd0_base_pa +
+	       (u64)(pd1_idx - d->bar1_pd1_count - 1u) * 4096ULL;
+}
+
+/* 2 MiB VID_MEM leaf (same encoding as vgpu_hw_bar1_selftest_slot). */
+static u64 mdev_dm_leaf2m(const struct vgpu_rs_dev *d, u64 vram_pa)
+{
+	if (dev_is_v3(d))
+		return 0x09ULL | (vram_pa & 0x000000fffffff000ULL);
+	return (((vram_pa >> 4) & 0x000fffffffffff00ULL) | 0x09ULL);
+}
+
+/* Write 2 MiB leaves mapping [va..va+size) -> [src_base..src_base+size).  The
+ * caller must have wired the PD1 entries (mdev_dm_pd1_ensure_locked) and hold
+ * bar1_dm_lock. */
+static int mdev_dm_write_leaves_locked(struct vgpu_rs_dev *d, u64 va,
+				       u64 size, u64 src_base)
+{
+	u64 done = 0, zero64 = 0ULL;
+
+	while (done < size) {
+		u64 cur_va = va + done;
+		u64 cur_src = src_base + done;
+		u32 pd1_idx = vgpu_dm_pd1_index(cur_va);
+		u64 entry_off = vgpu_dm_pd0_entry_off(cur_va);
+		u64 leaf2m;
+		u64 pd0_pa;
+
+		if (pd1_idx == 0)
+			return -EINVAL;
+		if (pd1_idx > d->bar1_pd1_count + d->bar1_dm_high_pd1_count)
+			return -EINVAL;
+		pd0_pa = mdev_dm_pd0_pa(d, pd1_idx);
+		leaf2m = mdev_dm_leaf2m(d, cur_src);
+		if (vgpu_rs_phys_vram_rw(d, pd0_pa + entry_off,
+					 &leaf2m, 8, true) != 0)
+			return -EIO;
+		if (vgpu_rs_phys_vram_rw(d, pd0_pa + entry_off + 8ULL,
+					 &zero64, 8, true) != 0)
+			return -EIO;
+		done += VGPU_DM_UNIT_SIZE;
+	}
+	return 0;
+}
+
+/* Clear exactly the 2 MiB leaves a slice used (used at teardown).  The PD1
+ * entries remain wired; a later slice reuses them.  Caller holds bar1_dm_lock. */
+static int mdev_dm_clear_leaves_locked(struct vgpu_rs_dev *d, u64 va, u64 size)
+{
+	u64 done = 0, zero64 = 0ULL;
+	int rc = 0;
+
+	while (done < size) {
+		u64 cur_va = va + done;
+		u32 pd1_idx = vgpu_dm_pd1_index(cur_va);
+		u64 entry_off = vgpu_dm_pd0_entry_off(cur_va);
+		u64 pd0_pa;
+
+		if (pd1_idx == 0)
+			break;
+		if (pd1_idx > d->bar1_pd1_count + d->bar1_dm_high_pd1_count)
+			break;
+		pd0_pa = mdev_dm_pd0_pa(d, pd1_idx);
+		if (vgpu_rs_phys_vram_rw(d, pd0_pa + entry_off,
+					 &zero64, 8, true) != 0)
+			rc = -EIO;
+		if (vgpu_rs_phys_vram_rw(d, pd0_pa + entry_off + 8ULL,
+					 &zero64, 8, true) != 0)
+			rc = -EIO;
+		done += VGPU_DM_UNIT_SIZE;
+	}
+	return rc;
+}
+
+/* Clear the leaves a slice used and invalidate the MMU.  On success the BAR1 VA
+ * is returned to the pool; on failure the VA is kept reserved (never reused)
+ * and -EIO is returned so the caller quarantines the slice.  Takes
+ * bar1_dm_lock. */
+static int mdev_dm_revoke(struct vgpu_rs_dev *d, u64 va, u64 size, bool free_va)
+{
+	int rc;
+
+	mutex_lock(&d->bar1_dm_lock);
+	rc = mdev_dm_clear_leaves_locked(d, va, size);
+	if (rc == 0 && mdev_flush_phys_mmu(d) != 0)
+		rc = -EIO;
+	if (rc == 0 && free_va)
+		mdev_dm_va_free_locked(d, va, size);
+	else if (rc != 0)
+		pr_warn("vgpu_rs: slice direct map revoke FAILED va=0x%llx size=%llu - VA kept, slice quarantined\n",
+			va, size);
+	mutex_unlock(&d->bar1_dm_lock);
+	return rc;
+}
+
+/* Validate an established direct map by bouncing a canary through the direct
+ * window and the PRAMIN window at one dword in EACH 512 MiB PD0 span (PD1
+ * entry) the slice covers, not only the final leaf.  `va` is the direct-map
+ * BAR1 VA (passed in explicitly so the caller has not yet committed it to
+ * m->slice_map_va) and `map` the ioremap_wc window over it.  For every span:
+ *   1. read the original via PRAMIN (if this fails nothing was written, so we
+ *      fail the self-test with -EIO without attempting any write/restore),
+ *   2. write a PRAMIN-seeded canary via PRAMIN and verify it reads back through
+ *      the direct map BEFORE any direct-map write,
+ *   3. write a second canary via the direct map and verify via PRAMIN,
+ *   4. ALWAYS restore the original via PRAMIN (cleanup) and verify the restore.
+ * A failure of the restore write or its read-back verification is reported as
+ * VGPU_DM_ST_RESTORE_FAILED (unrecoverable: the guest dword is untrusted), and
+ * the caller must revoke, quarantine the slice, and unwind mdev creation.  If
+ * an earlier canary step failed but the restore succeeded, memory is clean, so
+ * a recoverable -EIO lets the caller fall back to the PRAMIN path.  Never reads
+ * m->slice_map_va. */
+static int mdev_dm_selftest(struct vgpu_rs_mdev *m, u64 va, void __iomem *map)
+{
+	struct vgpu_rs_dev *d = m->parent;
+	u64 size = m->slice.size;
+	u32 first_pd1 = vgpu_dm_pd1_index(va);
+	u32 last_pd1 = vgpu_dm_pd1_index(va + size - 1ULL);
+	u32 pd1;
+
+	if (size < 4ULL)
+		return -EINVAL;
+	for (pd1 = first_pd1; pd1 <= last_pd1; pd1++) {
+		u64 span_start = (u64)pd1 << 29;
+		u64 test_va = (span_start > va) ? span_start : va;
+		u64 rel = test_va - va;
+		u64 phys = m->slice.base + rel;
+		u32 orig = 0, canary_a = 0xdeadbeefu ^ (u32)pd1;
+		u32 canary_b = 0x5a5aa5a5u ^ (u32)pd1;
+		u32 back = 0;
+		bool ok = true;
+
+		/* 1. read the original via PRAMIN.  On failure nothing was written
+		 * at this location, so fail the self-test without any write/restore
+		 * (a recoverable PRAMIN fallback is safe). */
+		if (vgpu_rs_phys_vram_rw(d, phys, &orig, 4, false) != 0)
+			return -EIO;
+		/* 2. PRAMIN-seeded canary, verified via the direct map FIRST. */
+		if (vgpu_rs_phys_vram_rw(d, phys, &canary_a, 4, true) != 0)
+			ok = false;
+		if (ok) {
+			mb();
+			back = readl(map + rel);
+			rmb();
+			if (back != canary_a)
+				ok = false;
+		}
+		/* 3. direct-map canary, verified via PRAMIN. */
+		if (ok) {
+			writel(canary_b, map + rel);
+			mb();
+			(void)readl(map + rel);
+			rmb();
+			back = 0;
+			if (vgpu_rs_phys_vram_rw(d, phys, &back, 4, false) != 0 ||
+			    back != canary_b)
+				ok = false;
+		}
+		/* 4. ALWAYS restore the original and verify (cleanup), so no canary
+		 * is left behind even if a step above failed.  A failure of the
+		 * restore write or its verification leaves the guest dword
+		 * untrusted: report the DISTINCT error. */
+		if (vgpu_rs_phys_vram_rw(d, phys, &orig, 4, true) != 0)
+			return VGPU_DM_ST_RESTORE_FAILED;
+		back = 0;
+		if (vgpu_rs_phys_vram_rw(d, phys, &back, 4, false) != 0 ||
+		    back != orig)
+			return VGPU_DM_ST_RESTORE_FAILED;
+		/* The restore succeeded, so the span is clean.  If a canary step
+		 * failed, the direct map itself is suspect: fall back to the PRAMIN
+		 * path with a recoverable error. */
+		if (!ok)
+			return -EIO;
+	}
+	return 0;
+}
+
+/* Build and validate the host-only slice direct map for an mdev.  Call at
+ * mdev create, after the VRAM slice is allocated and before the guest starts.
+ * The per-parent VA pool is built LAZILY on the first slice map (never at load
+ * or mdev create), so with slice_direct_map=0 no bitmap is allocated and no
+ * PD1/PRAMIN access happens.  On a recoverable failure (unavailable pool,
+ * self-test canary mismatch after a clean restore) the mdev keeps working
+ * through the PRAMIN path and logs why; if the leaves cannot be revoke-cleaned,
+ * m->slice_dm_quarantine is set.  On a self-test RESTORE failure the guest
+ * dword is untrusted: we revoke, quarantine regardless of the revoke outcome,
+ * and return VGPU_DM_ST_RESTORE_FAILED so mdev creation unwinds. */
+int mdev_dm_map_slice(struct vgpu_rs_mdev *m)
+{
+	struct vgpu_rs_dev *d;
+	u64 va = 0, size, phys_base;
+	void __iomem *map = NULL;
+	int rc;
+
+	if (!m || !(d = m->parent))
+		return -ENODEV;
+	size = m->slice.size;
+	if (!size)
+		return -EINVAL;
+	if (m->slice_va)
+		return 0; /* already mapped */
+
+	mutex_lock(&d->bar1_dm_lock);
+	/* Lazy pool init: build the VA pool only on first use. */
+	if (!d->bar1_dm_init_done)
+		mdev_dm_pool_init_locked(d);
+	if (!d->bar1_hw_ready || !d->bar1_rebar_mode || !d->bar1_dm_init_done) {
+		mutex_unlock(&d->bar1_dm_lock);
+		return -ENOSPC;
+	}
+
+	rc = mdev_dm_va_alloc_locked(d, size, &va);
+	if (rc != 0) {
+		pr_info("vgpu_rs[vm%u]: slice direct map unavailable (need %llu MiB, free %llu MiB) - using PRAMIN\n",
+			m->vm_id, size >> 20, ((u64)d->bar1_dm_free_units << 21) >> 20);
+		mutex_unlock(&d->bar1_dm_lock);
+		return rc;
+	}
+	/* Isolation/BUG_ON-free assert: the allocated VA never overlaps PD1[0]
+	 * (GSP-RM) or any guest EPT slot window. */
+	if (!mdev_dm_va_range_isolated(d, va, size)) {
+		mdev_dm_va_free_locked(d, va, size);
+		mutex_unlock(&d->bar1_dm_lock);
+		return -EINVAL;
+	}
+
+	phys_base = m->slice.base;
+	rc = mdev_dm_pd1_ensure_locked(d, va, size);
+	if (rc == 0)
+		rc = mdev_dm_write_leaves_locked(d, va, size, phys_base);
+	mutex_unlock(&d->bar1_dm_lock);
+	if (rc != 0)
+		goto revoke;
+
+	/* Do not ioremap or self-test until the invalidation succeeded. */
+	if (mdev_flush_phys_mmu(d) != 0) {
+		rc = -EIO;
+		goto revoke;
+	}
+	map = ioremap_wc(d->bar1_phys_base + va, size);
+	if (!map) {
+		rc = -ENOMEM;
+		goto revoke;
+	}
+	rc = mdev_dm_selftest(m, va, map);
+	if (rc == VGPU_DM_ST_RESTORE_FAILED) {
+		pr_warn("vgpu_rs[vm%u]: slice direct map self-test RESTORE FAILED - guest VRAM untrusted, unwinding mdev\n",
+			m->vm_id);
+		iounmap(map);
+		map = NULL;
+		goto revoke_quarantine;
+	}
+	if (rc != 0) {
+		pr_warn("vgpu_rs[vm%u]: slice direct map self-test FAILED - using PRAMIN\n",
+			m->vm_id);
+		iounmap(map);
+		map = NULL;
+		goto revoke;
+	}
+
+	m->slice_va = map;
+	m->slice_map_va = va;
+	m->had_direct_map = true;
+	pr_info("vgpu_rs[vm%u]: slice direct map ON (va=0x%llx..+%llu MiB, slice=[0x%llx..+%llu MiB))\n",
+		m->vm_id, va, size >> 20, m->slice.base, size >> 20);
+	return 0;
+
+revoke:
+	if (mdev_dm_revoke(d, va, size, true) != 0) {
+		m->slice_dm_quarantine = true;
+		pr_warn("vgpu_rs[vm%u]: slice direct map revoke FAILED - slice quarantined\n",
+			m->vm_id);
+	}
+	return rc;
+
+revoke_quarantine:
+	/* Self-test restore failed: the guest dword is now untrusted.  Revoke the
+	 * mapping and quarantine the slice REGARDLESS of the revoke outcome, then
+	 * fail mdev creation so the caller unwinds (never continue via PRAMIN on a
+	 * corrupted guest dword). */
+	m->slice_dm_quarantine = true;
+	if (mdev_dm_revoke(d, va, size, true) != 0)
+		pr_warn("vgpu_rs[vm%u]: slice direct map revoke FAILED - slice quarantined\n",
+			m->vm_id);
+	return VGPU_DM_ST_RESTORE_FAILED;
+}
+
+/* Tear down the host-only slice direct map.  Call at mdev remove BEFORE the
+ * slice is scrubbed/freed and on any path that would otherwise leave a stale
+ * window.  Returns 0 on a clean revoke; <0 (and sets m->slice_dm_quarantine)
+ * if the MMU invalidation failed. */
+int mdev_dm_unmap_slice(struct vgpu_rs_mdev *m)
+{
+	struct vgpu_rs_dev *d;
+	u64 va, size;
+	int rc;
+
+	if (!m || !(d = m->parent) || !m->slice_va)
+		return 0;
+	va = m->slice_map_va;
+	size = m->slice.size;
+	iounmap(m->slice_va);
+	m->slice_va = NULL;
+	m->slice_map_va = 0;
+
+	rc = mdev_dm_revoke(d, va, size, true);
+	if (rc != 0)
+		m->slice_dm_quarantine = true;
+	return rc;
+}
+
+/* Fast slice-internal host VRAM access.  Uses the host-only linear BAR1 direct
+ * map when the range is inside this VM's own slice, the map is live, and the
+ * access is 4-byte aligned in address AND length; anything sub-dword or
+ * unaligned falls back to the GPU-wide PRAMIN window (vgpu_rs_phys_vram_rw). */
+int vgpu_rs_vram_rw_m(struct vgpu_rs_mdev *m, u64 phys_fb_off,
+		     void *buf, size_t len, bool write)
+{
+	struct vgpu_rs_dev *d;
+	void __iomem *va;
+	u64 off, t0;
+
+	if (!m || !buf)
+		return -EINVAL;
+	d = m->parent;
+	if (len == 0)
+		return 0;
+	if (phys_fb_off + len < phys_fb_off)
+		return -EINVAL;
+
+	if (m->slice_va &&
+	    (phys_fb_off & 3ULL) == 0 && (len & 3u) == 0 &&
+	    phys_fb_off >= m->slice.base &&
+	    phys_fb_off + len <= m->slice.base + m->slice.size) {
+		off = phys_fb_off - m->slice.base;
+		va = m->slice_va + off;
+		t0 = ktime_get_ns();
+		if (write) {
+			memcpy_toio(va, buf, len);
+			/* Flush like PRAMIN: mb() then read the naturally aligned
+			 * dword (i.e. (addr & ~3), == va + vgpu_dm_aligned_dword_off)
+			 * holding the final written byte, then rmb(). */
+			mb();
+			(void)readl(va + vgpu_dm_aligned_dword_off(len));
+			rmb();
+		} else {
+			memcpy_fromio(buf, va, len);
+			rmb();
+		}
+		atomic64_inc(&m->prof_direct_ops);
+		atomic64_add(ktime_get_ns() - t0, &m->prof_direct_ns);
+		return 0;
+	}
+
+	t0 = ktime_get_ns();
+	{
+		int rc = vgpu_rs_phys_vram_rw(d, phys_fb_off, buf, len, write);
+		atomic64_inc(&m->prof_pramin_rw_ops);
+		atomic64_add(ktime_get_ns() - t0, &m->prof_pramin_rw_ns);
+		return rc;
+	}
 }
 
 void vgpu_hw_bar1_init(struct vgpu_rs_dev *d)

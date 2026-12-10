@@ -196,6 +196,27 @@ struct vgpu_rs_dev {
 	wait_queue_head_t drain_readers_wq; /* PF-owned wait queue for mdev drain_readers (Astra R12 #10) */
 	void *rusd_va;
 	dma_addr_t rusd_dma;
+
+	/* Opt-in host-only linear BAR1 direct map of each VM's VRAM slice
+	 * (slice_direct_map).  A per-parent bitmap VA allocator over the free
+	 * host VA above the EPT slot region in native ReBAR BAR1, wiring extra
+	 * host-only PD1 entries (never PD1[0]) and 2 MiB leaves so a small
+	 * ioremap_wc window can service slice-internal host VRAM accesses without
+	 * the 1 MiB PRAMIN BAR0 window moves in vgpu_rs_phys_vram_rw.  All state
+	 * below is guarded by bar1_dm_lock (a process-context mutex: every caller
+	 * is sleepable); the bitmap and PD1/leaf programming are never done with
+	 * IRQs off. */
+	struct mutex bar1_dm_lock;
+	bool bar1_dm_init_done;
+	bool bar1_dm_fini_failed; /* latched if the direct-map pool teardown could not clear/flush: leave PD1 base/count as-is, device needs a reset */
+	u64 bar1_dm_pool_start;   /* BAR1 VA offset of the first host-direct byte */
+	u64 bar1_dm_pool_len;     /* bytes of host-direct VA pool (2 MiB aligned) */
+	u64 bar1_dm_pd0_base_pa;  /* PA of the first fresh host-only PD0 page (past the ones wired in vgpu_hw_bar1_init) */
+	u32 bar1_dm_high_pd1_count;/* count of host-wired high PD1 entries (indices bar1_pd1_count+1 ..) */
+	unsigned long *bar1_dm_bitmap; /* 2 MiB-unit bitmap: 1 = allocated, 0 = free (pre-allocated) */
+	u32 bar1_dm_nbits;        /* number of 2 MiB units in the pool (pool_len >> 21) */
+	u32 bar1_dm_free_units;   /* current count of free units (maintained under bar1_dm_lock) */
+	atomic64_t pramin_window_moves; /* # of BAR0 PRAMIN window reprogrammings (per-parent, PROF) */
 };
 
 /* Host GPU helpers implemented in vgpu_rs_kmod.c */
