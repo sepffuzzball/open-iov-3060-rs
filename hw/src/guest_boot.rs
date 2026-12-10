@@ -512,20 +512,20 @@ impl GuestBar0Model {
     }
 
     /// Raise GA102 Subtree 0 (`LEAF[0..1]`, vectors `0..63`) non-stall engine
-    /// completion interrupts (GR0/CE/NVDEC/NVENC), masked by guest `LEAF_EN[0..1]`.
-    /// Returns `true` when at least one enabled bit was raised and `TOP_EN[0]` bit 0
-    /// is enabled so the caller should inject MSI-X vector 0.
+    /// completion interrupts (GR0/CE/NVDEC/NVENC). Real HW latches LEAF status
+    /// regardless of the guest's `LEAF_EN`, so every incoming completion bit is
+    /// latched; the enable mask only gates `TOP`/interrupt assertion. Returns
+    /// `true` when the latched (pending) & enabled bits for the subtree AND
+    /// `TOP_EN[0]` bit 0 are all nonzero, so the caller should inject MSI-X 0.
     #[must_use]
     pub fn raise_nonstall_mask(&mut self, leaf0_mask: u32, leaf1_mask: u32) -> bool {
-        let m0 = leaf0_mask & self.intr_leaf_en[0];
-        let m1 = leaf1_mask & self.intr_leaf_en[1];
-        if m0 == 0 && m1 == 0 {
-            return false;
-        }
-        self.intr_leaf[0] |= m0;
-        self.intr_leaf[1] |= m1;
+        // Latch all incoming completion bits regardless of leaf enable.
+        self.intr_leaf[0] |= leaf0_mask;
+        self.intr_leaf[1] |= leaf1_mask;
+        // TOP reflects (pending & enabled) for the subtree, not raw latched status.
+        // LEAF[0] and LEAF[1] are the same subtree pair (pair 0).
         self.recompute_intr_top_for_leaf(0);
-        (self.intr_top_en[0] & 1) != 0
+        self.pair_pending_enabled(0) != 0 && self.pair_top_en_bit_set(0)
     }
 
     /// Read a 32-bit BAR0 register at byte offset `off`, returning `Some(val)`
@@ -974,12 +974,28 @@ impl GuestBar0Model {
             if let Some(slot) = self.intr_leaf_en.get_mut(idx) {
                 *slot |= val;
             }
-            return Some(GuestTrapAction::None);
+            // Enabling a leaf changes (pending & enabled) so the subtree TOP
+            // status must be recomputed.  If this enables a leaf that has an
+            // already-latched pending bit, inject MSI-X 0 so the guest re-enters
+            // its ISR and services the completion we latched while it was
+            // disabled (catch-up delivery).
+            self.recompute_intr_top_for_leaf(idx);
+            let pair_base = idx & !1usize;
+            return Some(if self.pair_pending_enabled(pair_base) != 0
+                && self.pair_top_en_bit_set(pair_base)
+            {
+                GuestTrapAction::RaiseMsix0
+            } else {
+                GuestTrapAction::None
+            });
         }
         if let Some(idx) = reg_index(off, REG_CPU_INTR_LEAF_EN_CLR_BASE, NUM_INTR_LEAVES) {
             if let Some(slot) = self.intr_leaf_en.get_mut(idx) {
                 *slot &= !val;
             }
+            // Disabling a leaf can clear the last (pending & enabled) bit, so the
+            // subtree TOP status must be recomputed.
+            self.recompute_intr_top_for_leaf(idx);
             return Some(GuestTrapAction::None);
         }
         if let Some(idx) = reg_index(off, REG_CPU_INTR_TOP_BASE, NUM_INTR_TOPS) {
@@ -992,7 +1008,13 @@ impl GuestBar0Model {
             if let Some(slot) = self.intr_top_en.get_mut(idx) {
                 *slot |= val;
             }
-            return Some(GuestTrapAction::None);
+            // Catch-up delivery: enabling a previously-disabled subtree top can
+            // unmask an already-pending (and leaf-enabled) interrupt.
+            return Some(if self.top_en_set_has_pending(idx, val) {
+                GuestTrapAction::RaiseMsix0
+            } else {
+                GuestTrapAction::None
+            });
         }
         if let Some(idx) = reg_index(off, REG_CPU_INTR_TOP_EN_CLR_BASE, NUM_INTR_TOPS) {
             if let Some(slot) = self.intr_top_en.get_mut(idx) {
@@ -1012,15 +1034,18 @@ impl GuestBar0Model {
         }
     }
 
+    /// Recompute the `CPU_INTR_TOP` status bit for the subtree containing
+    /// `leaf_idx`. Real HW semantics: `TOP` reflects `(LEAF & LEAF_EN)` OR-reduced
+    /// across the leaf pair (i.e. pending & enabled only), never raw latched
+    /// status - the leaf enable gates `TOP`/interrupt assertion while LEAF keeps
+    /// latching regardless.
     fn recompute_intr_top_for_leaf(&mut self, leaf_idx: usize) {
         let pair_base = leaf_idx & !1usize;
-        let pair_hi = pair_base | 1usize;
-        let active = self.intr_leaf.get(pair_base).copied().unwrap_or(0) != 0
-            || self.intr_leaf.get(pair_hi).copied().unwrap_or(0) != 0;
-        let top_bit_total = leaf_idx.wrapping_shr(1);
+        let top_bit_total = pair_base.wrapping_shr(1);
         let top_idx = top_bit_total.wrapping_shr(5);
         let top_bit = u32::try_from(top_bit_total & 31).unwrap_or(0);
         let mask = 1u32.wrapping_shl(top_bit);
+        let active = self.pair_pending_enabled(pair_base) != 0;
         if let Some(top) = self.intr_top.get_mut(top_idx) {
             if active {
                 *top |= mask;
@@ -1028,6 +1053,44 @@ impl GuestBar0Model {
                 *top &= !mask;
             }
         }
+    }
+
+    /// Leaf bits that are both pending and enabled in leaf `leaf_idx`.
+    fn leaf_pending_enabled(&self, leaf_idx: usize) -> u32 {
+        self.intr_leaf.get(leaf_idx).copied().unwrap_or(0)
+            & self.intr_leaf_en.get(leaf_idx).copied().unwrap_or(0)
+    }
+
+    /// Nonzero if any leaf bit in the subtree pair `pair_base` is pending & enabled.
+    fn pair_pending_enabled(&self, pair_base: usize) -> u32 {
+        self.leaf_pending_enabled(pair_base) | self.leaf_pending_enabled(pair_base | 1usize)
+    }
+
+    /// True if the `TOP_EN` bit gating subtree pair `pair_base` is set.
+    fn pair_top_en_bit_set(&self, pair_base: usize) -> bool {
+        let top_bit_total = pair_base.wrapping_shr(1);
+        let top_idx = top_bit_total.wrapping_shr(5);
+        let top_bit = u32::try_from(top_bit_total & 31).unwrap_or(0);
+        let mask = 1u32.wrapping_shl(top_bit);
+        self.intr_top_en.get(top_idx).copied().unwrap_or(0) & mask != 0
+    }
+
+    /// After a `CPU_INTR_TOP_EN_SET` write to top register `idx` with `val`,
+    /// returns true if any just-enabled subtree has pending & enabled leaf bits.
+    fn top_en_set_has_pending(&self, idx: usize, val: u32) -> bool {
+        for bit in 0..32u32 {
+            if (val & (1u32 << bit)) == 0 {
+                continue;
+            }
+            let top_bit_total = idx
+                .wrapping_mul(32)
+                .wrapping_add(usize::try_from(bit).unwrap_or(0));
+            let pair_base = top_bit_total.wrapping_shl(1);
+            if pair_base < NUM_INTR_LEAVES && self.pair_pending_enabled(pair_base) != 0 {
+                return true;
+            }
+        }
+        false
     }
 }
 
@@ -1226,5 +1289,112 @@ mod tests {
         // hardware allowlist, so the model must not claim them.
         assert!(model.mmio_read32_opt(REG_PFB_NISO_FLUSH_SYSMEM_ADDR, 0).is_none());
         assert!(model.mmio_read32_opt(REG_PFB_NISO_FLUSH_SYSMEM_ADDR_HI, 0).is_none());
+    }
+
+    #[test]
+    fn nonstall_latch_while_leaf_disabled_then_enable_catches_up() {
+        // (a) Real HW latches LEAF status regardless of enable. A completion raised
+        // while the leaf is disabled must be latched with no MSI; a later LEAF_EN_SET
+        // must deliver a catch-up MSI-X 0 and the latched bit must still be readable.
+        let mut m = GuestBar0Model::new(4u64 << 30);
+        // Subtree 0 top enable is set, but leaf0 enable is not (OpenRM clears leaf
+        // enables while servicing interrupts).
+        let _ = m.mmio_write32(REG_CPU_INTR_TOP_EN_SET_BASE, 0x0000_0001);
+
+        // Bit 0 (GR0) raised while leaf0 disabled: latched, no MSI.
+        assert!(!m.raise_nonstall_mask(0x0000_0001, 0));
+        assert_eq!(m.mmio_read32(REG_CPU_INTR_LEAF_BASE, 0), 0x0000_0001);
+        assert_eq!(m.mmio_read32(REG_CPU_INTR_TOP_BASE, 0), 0x0000_0000);
+
+        // Enabling leaf0 bit 0 catches up: the write raises MSI-X 0 and the latched
+        // bit remains readable (it was not discarded while disabled).
+        assert_eq!(
+            m.mmio_write32(REG_CPU_INTR_LEAF_EN_SET_BASE, 0x0000_0001),
+            GuestTrapAction::RaiseMsix0
+        );
+        assert_eq!(m.mmio_read32(REG_CPU_INTR_LEAF_BASE, 0), 0x0000_0001);
+        assert_eq!(m.mmio_read32(REG_CPU_INTR_TOP_BASE, 0), 0x0000_0001);
+    }
+
+    #[test]
+    fn nonstall_latch_while_top_disabled_then_top_enable_catches_up() {
+        // (b) With the leaf enabled but the subtree top disabled, a raised bit is
+        // latched (and visible in TOP status) but no MSI is injected; a subsequent
+        // TOP_EN_SET must deliver a catch-up MSI-X 0.
+        let mut m = GuestBar0Model::new(4u64 << 30);
+        let _ = m.mmio_write32(REG_CPU_INTR_LEAF_EN_SET_BASE, 0x0000_0001);
+
+        assert!(!m.raise_nonstall_mask(0x0000_0001, 0));
+        assert_eq!(m.mmio_read32(REG_CPU_INTR_LEAF_BASE, 0), 0x0000_0001);
+        // TOP reflects pending & enabled leaf status even with TOP_EN off.
+        assert_eq!(m.mmio_read32(REG_CPU_INTR_TOP_BASE, 0), 0x0000_0001);
+
+        assert_eq!(
+            m.mmio_write32(REG_CPU_INTR_TOP_EN_SET_BASE, 0x0000_0001),
+            GuestTrapAction::RaiseMsix0
+        );
+    }
+
+    #[test]
+    fn nonstall_leaf_w1c_clears_only_written_bits() {
+        // (c) A guest W1C to LEAF clears only the bits it writes and must not touch
+        // a completion that was newly latched after the guest read.
+        let mut m = GuestBar0Model::new(4u64 << 30);
+        let _ = m.mmio_write32(REG_CPU_INTR_TOP_EN_SET_BASE, 0x0000_0001);
+        let _ = m.mmio_write32(REG_CPU_INTR_LEAF_EN_SET_BASE, 0x0000_0007); // bits 0,1,2
+
+        assert!(m.raise_nonstall_mask(0x0000_0005, 0)); // bits 0 and 2
+        assert_eq!(m.mmio_read32(REG_CPU_INTR_LEAF_BASE, 0), 0x0000_0005);
+
+        // A new completion at bit 1 arrives while the guest is about to W1C bit 0.
+        let _ = m.raise_nonstall_mask(0x0000_0002, 0);
+        assert_eq!(m.mmio_read32(REG_CPU_INTR_LEAF_BASE, 0), 0x0000_0007);
+
+        // Guest W1C clears only bit 0; the newly-latched bit 1 survives.
+        let _ = m.mmio_write32(REG_CPU_INTR_LEAF_BASE, 0x0000_0001);
+        assert_eq!(m.mmio_read32(REG_CPU_INTR_LEAF_BASE, 0), 0x0000_0006);
+        // The surviving enabled bits keep the subtree TOP status set.
+        assert_eq!(m.mmio_read32(REG_CPU_INTR_TOP_BASE, 0), 0x0000_0001);
+    }
+
+    #[test]
+    fn nonstall_all_enabled_behavior_unchanged() {
+        // (d) With leaf, subtree top, and TOP_EN all enabled (the happy path), a
+        // raised completion injects and W1C clears exactly as before.
+        let mut m = GuestBar0Model::new(4u64 << 30);
+        let _ = m.mmio_write32(REG_CPU_INTR_TOP_EN_SET_BASE, 0x0000_0001);
+        let _ = m.mmio_write32(REG_CPU_INTR_LEAF_EN_SET_BASE, 0x0000_00ff);
+        let _ = m.mmio_write32(REG_CPU_INTR_LEAF_EN_SET_BASE + 4, 0x0000_00ff);
+
+        assert!(m.raise_nonstall_mask(0x0000_0081, 0x0000_0081));
+        assert_eq!(m.mmio_read32(REG_CPU_INTR_LEAF_BASE, 0), 0x0000_0081);
+        assert_eq!(m.mmio_read32(REG_CPU_INTR_LEAF_BASE + 4, 0), 0x0000_0081);
+        assert_eq!(m.mmio_read32(REG_CPU_INTR_TOP_BASE, 0), 0x0000_0001);
+
+        let _ = m.mmio_write32(REG_CPU_INTR_LEAF_BASE, 0x0000_0081);
+        let _ = m.mmio_write32(REG_CPU_INTR_LEAF_BASE + 4, 0x0000_0081);
+        assert_eq!(m.mmio_read32(REG_CPU_INTR_LEAF_BASE, 0), 0);
+        assert_eq!(m.mmio_read32(REG_CPU_INTR_LEAF_BASE + 4, 0), 0);
+        assert_eq!(m.mmio_read32(REG_CPU_INTR_TOP_BASE, 0), 0);
+    }
+
+    #[test]
+    fn gsp_vector_155_path_unchanged() {
+        // (e) The GSP event vector 155 path is unchanged: it latches LEAF[4] bit 27
+        // and injects MSI-X 0 regardless of the (still-zero default) leaf/top enables.
+        let mut m = GuestBar0Model::new(4u64 << 30);
+        assert_eq!(m.raise_gsp_event_irq(), GuestTrapAction::RaiseMsix0);
+        assert_ne!(
+            m.mmio_read32(REG_CPU_INTR_LEAF_BASE + 4 * 4, 0) & (1u32 << 27),
+            0
+        );
+        assert_eq!(
+            m.mmio_write32(REG_CPU_INTR_LEAF_TRIGGER, 155),
+            GuestTrapAction::RaiseMsix0
+        );
+        assert_ne!(
+            m.mmio_read32(REG_CPU_INTR_LEAF_BASE + 4 * 4, 0) & (1u32 << 27),
+            0
+        );
     }
 }

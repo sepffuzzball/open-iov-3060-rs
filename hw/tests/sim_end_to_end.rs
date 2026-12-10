@@ -591,32 +591,42 @@ fn ga102_570_144_abi_encoders_and_sig_selection() {
 #[test]
 fn guest_bar0_raise_nonstall_mask_routes_gr0_and_ce_vectors() {
     use vgpu_hw::guest_boot::{
-        GuestBar0Model, REG_CPU_INTR_LEAF_BASE, REG_CPU_INTR_LEAF_EN_SET_BASE,
+        GuestBar0Model, GuestTrapAction, REG_CPU_INTR_LEAF_BASE, REG_CPU_INTR_LEAF_EN_SET_BASE,
         REG_CPU_INTR_TOP_BASE, REG_CPU_INTR_TOP_EN_SET_BASE,
     };
 
     let mut m = GuestBar0Model::new(4u64 << 30);
 
-    // Before guest enables leaf0/top0, raising bit 0 (GR0) or bit 7 (CE3) must not inject.
+    // Real HW latches LEAF status regardless of the enable, so raising bit 0 (GR0)
+    // / bit 7 (CE3) before the leaf/top enables latch the bits but must NOT inject.
     assert!(!m.raise_nonstall_mask(0x0000_0081, 0));
-    assert_eq!(m.mmio_read32(REG_CPU_INTR_LEAF_BASE, 0), 0);
+    assert_eq!(m.mmio_read32(REG_CPU_INTR_LEAF_BASE, 0), 0x0000_0081);
     assert_eq!(m.mmio_read32(REG_CPU_INTR_TOP_BASE, 0), 0);
 
     // Enable subtree 0 top bit (bit 0) and leaf0 bits 0 (GR0) + 7 (CE3), plus leaf1 bit 0.
-    let _ = m.mmio_write32(REG_CPU_INTR_TOP_EN_SET_BASE, 0x0000_0001);
-    let _ = m.mmio_write32(REG_CPU_INTR_LEAF_EN_SET_BASE, 0x0000_0081);
+    // The top enable alone does not inject (no pending & enabled bits yet).
+    assert_eq!(
+        m.mmio_write32(REG_CPU_INTR_TOP_EN_SET_BASE, 0x0000_0001),
+        GuestTrapAction::None
+    );
+    // Enabling a leaf that already has a latched completion triggers catch-up MSI.
+    assert_eq!(
+        m.mmio_write32(REG_CPU_INTR_LEAF_EN_SET_BASE, 0x0000_0081),
+        GuestTrapAction::RaiseMsix0
+    );
     let _ = m.mmio_write32(REG_CPU_INTR_LEAF_EN_SET_BASE + 4, 0x0000_0001);
-
-    // Unmasked bits raise leaf0/leaf1 and set TOP0 bit 0; masked bits are ignored.
-    assert!(m.raise_nonstall_mask(0x0000_0083, 0x0000_0003));
-    assert_eq!(m.mmio_read32(REG_CPU_INTR_LEAF_BASE, 0), 0x0000_0081);
-    assert_eq!(m.mmio_read32(REG_CPU_INTR_LEAF_BASE + 4, 0), 0x0000_0001);
     assert_eq!(m.mmio_read32(REG_CPU_INTR_TOP_BASE, 0), 0x0000_0001);
 
-    // W1C clearing leaf0 + leaf1 clears TOP0 bit 0 cleanly.
+    // Unmasked bits raise leaf0/leaf1 and set TOP0 bit 0 (pending & enabled).
+    assert!(m.raise_nonstall_mask(0x0000_0083, 0x0000_0003));
+    assert_eq!(m.mmio_read32(REG_CPU_INTR_LEAF_BASE, 0), 0x0000_0083);
+    assert_eq!(m.mmio_read32(REG_CPU_INTR_LEAF_BASE + 4, 0), 0x0000_0003);
+    assert_eq!(m.mmio_read32(REG_CPU_INTR_TOP_BASE, 0), 0x0000_0001);
+
+    // W1C clearing leaf0 + leaf1 clears TOP0 bit 0 cleanly and leaves untouched bits.
     let _ = m.mmio_write32(REG_CPU_INTR_LEAF_BASE, 0x0000_0081);
     let _ = m.mmio_write32(REG_CPU_INTR_LEAF_BASE + 4, 0x0000_0001);
-    assert_eq!(m.mmio_read32(REG_CPU_INTR_LEAF_BASE, 0), 0);
-    assert_eq!(m.mmio_read32(REG_CPU_INTR_LEAF_BASE + 4, 0), 0);
+    assert_eq!(m.mmio_read32(REG_CPU_INTR_LEAF_BASE, 0), 0x0000_0002);
+    assert_eq!(m.mmio_read32(REG_CPU_INTR_LEAF_BASE + 4, 0), 0x0000_0002);
     assert_eq!(m.mmio_read32(REG_CPU_INTR_TOP_BASE, 0), 0);
 }
