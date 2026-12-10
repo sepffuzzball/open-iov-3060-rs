@@ -1205,6 +1205,73 @@ void mdev_ce_restore_regs(struct vgpu_guest_chan *ch,
 	ch->ce_src_origin = regs->src_origin;
 }
 
+/*
+ * Fail-fast CE guard reject signaling: instead of silently blocking the
+ * doorbell (leaving guest RM to wait forever), write the channel's error
+ * notifier (OGKM NvNotification for a ROBUST_CHANNEL error), permanently
+ * quarantine THIS channel only, and raise the non-stall interrupt so the guest
+ * RM observes the rejection and tears the channel down.  Does NOT touch other
+ * channels/VMs and does NOT tear down the whole VM.
+ *
+ * Must be called with m->chan_lock held (both the legacy `mdev_translate_ce_gpfifo`
+ * and the shadow `mdev_handle_shadow_ce_doorbell` CE doorbell paths).  Safe to
+ * call more than once: once the channel lifecycle is QUARANTINED the notifier
+ * & interrupt are no longer re-raised so repeated doorbells cannot flood the
+ * guest. `reason` is the Rust `CeFailReason` code, `w0`/`w1` are the decoded
+ * fail word pair (e.g. offending PA and span) for the log.
+ */
+static void mdev_ce_guard_fail_chan(struct vgpu_rs_mdev *m,
+				    struct vgpu_guest_chan *ch,
+				    u32 reason, u64 w0, u64 w1)
+{
+	u8 rc_hdr[14];
+	__le16 rc_status = cpu_to_le16(0xffffu);
+	u64 errn_base = ch->errn_base;
+	bool errn_sys = ch->errn_is_sys;
+	bool rc_notified = false;
+
+	/* Already quarantined by an earlier reject: suppress repeat notifier + IRQ. */
+	if (ch->submit.lifecycle == VGPU_CHAN_LC_QUARANTINED)
+		return;
+
+	/* NvNotification userD[8] (zeroed), info32=NV_ERR_INVALID_ARGUMENT (0x1f),
+	 * info16=0, status=0, reserved[3]=0, then data half at +14 set to 0xffff.
+	 * Mirrors the RC-error notifier write used on the dma_unmap preempt path. */
+	if (errn_base) {
+		int rcw1, rcw2;
+
+		memset(rc_hdr, 0, sizeof(rc_hdr));
+		put_unaligned_le32(0x1fu, rc_hdr + 8); /* info32 */
+		rcw1 = mdev_guest_mem_rw(m, errn_base, errn_sys,
+					rc_hdr, sizeof(rc_hdr), true);
+		wmb();
+		rcw2 = (rcw1 == 0) ? mdev_guest_mem_rw(m, errn_base + 14ULL, errn_sys,
+						      &rc_status, sizeof(rc_status), true) : rcw1;
+		rc_notified = (rcw1 == 0 && rcw2 == 0);
+		if (!rc_notified)
+			pr_warn_ratelimited("vgpu_rs[vm%u]: CE guard RC error notifier write failed for ho=0x%x (w1=%d w2=%d)\n",
+					    m->vm_id, ch->ho, rcw1, rcw2);
+	}
+
+	/* Quarantine ONLY this channel's submit state, not the VM. */
+	(void)vgpu_chan_submit_quarantine(&ch->submit);
+
+	/* Raise the non-stall interrupt so the guest RM observes the error. */
+	if (m->bar0_model) {
+		unsigned long bflags;
+		int inj;
+
+		spin_lock_irqsave(&m->bar0_lock, bflags);
+		inj = vgpu_guest_bar0_raise_nonstall(m->bar0_model, 0u, 0x1u);
+		spin_unlock_irqrestore(&m->bar0_lock, bflags);
+		if (inj == 1)
+			mdev_inject_irq(m, 0);
+	}
+
+	pr_warn_ratelimited("vgpu_rs[vm%u]: CE guard reject on ho=0x%x: reason=%u w0=0x%llx w1=0x%llx (channel quarantined, rc_notified=%d)\n",
+			    m->vm_id, ch->ho, reason, w0, w1, rc_notified ? 1 : 0);
+}
+
 bool mdev_translate_ce_gpfifo(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch,
 				     bool *out_touched_pt, bool *out_did_phys,
 				     bool *out_pre_copied, bool *out_unapplied_pt,
@@ -1421,6 +1488,8 @@ bool mdev_translate_ce_gpfifo(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch
 	if (!ok_all && sum.fail_reason != 0u) {
 		pr_warn_ratelimited("vgpu_rs[vm%u]: CE Rust guard fail reason=%u w0=0x%llx w1=0x%llx\n",
 				    m->vm_id, sum.fail_reason, sum.fail_word0, sum.fail_word1);
+		mdev_ce_guard_fail_chan(m, ch, sum.fail_reason,
+					sum.fail_word0, sum.fail_word1);
 	}
 
 	/* If an unsatisfied leading ACQUIRE blocked PT pre-copy OR guards a currently-unmapped
@@ -2205,9 +2274,12 @@ void mdev_handle_shadow_ce_doorbell(struct vgpu_rs_mdev *m, u32 host_tok,
 		if (!ok_all || rsem.needed) {
 			(void)vgpu_ce_shadow_abort_unpublished_v1(sc->ring);
 			mdev_free_staged_pres(&staged_pres);
-			if (!ok_all && sum.fail_reason != 0u)
+			if (!ok_all && sum.fail_reason != 0u) {
 				pr_warn_ratelimited("vgpu_rs[vm%u]: SHADOW CE guard reject reason=%u w0=0x%llx w1=0x%llx\n",
 						    m->vm_id, sum.fail_reason, sum.fail_word0, sum.fail_word1);
+				mdev_ce_guard_fail_chan(m, ch, sum.fail_reason,
+							sum.fail_word0, sum.fail_word1);
+			}
 			mutex_unlock(&m->chan_lock);
 			if (rsem.needed) {
 				u32 rtry, rmax = rsem.is_va_miss ? 1500u : 30u;
