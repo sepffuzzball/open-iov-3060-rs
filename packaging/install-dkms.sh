@@ -67,9 +67,9 @@ verify_and_extract() {
             sha256sum -c SHA256SUMS >/dev/null 2>&1 \
                 || die "SHA256SUMS verification failed for ${tarball}"
         )
-        info "SHA256SUMS verified for ${tarball}"
+        info "SHA256SUMS verified for ${tarball}" >&2
     else
-        warn "No SHA256SUMS in ${tarball}; skipping checksum verification"
+        warn "No SHA256SUMS in ${tarball}; skipping checksum verification" >&2
     fi
     printf '%s\n' "${src}"
 }
@@ -94,7 +94,9 @@ cmd_install() {
 
     local tmp
     tmp="$(mktemp -d -t vgpu_rs_dkms.XXXXXX)"
-    trap 'rm -rf "${tmp}"' EXIT
+    # tmp is local to cmd_install, so by the time the EXIT trap runs it is out
+    # of scope; guard against unterminated-variable failure under `set -u`.
+    trap 'rm -rf "${tmp:-}"' EXIT
 
     local src
     src="$(verify_and_extract "${tarball}" "${tmp}")"
