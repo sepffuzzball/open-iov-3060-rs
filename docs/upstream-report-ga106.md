@@ -7,6 +7,13 @@ Setup used for all results below: a single Proxmox VE 9 host (kernel
 (`10de:2504`) passed through with the stock 570.144 open guest driver, Debian 13
 guests. All runs without `iommu=pt` unless stated.
 
+Production status: This branch is deployed persistently on a Proxmox host
+through the systemd + DKMS packaging in `packaging/` (the DKMS bundle ships the
+verified Rust object so the host needs no Rust toolchain), with
+`PROFILES=7680m,2g` in `/etc/vgpu-rs.conf`. The GA106 boots at host start via the
+`vgpu-rs` oneshot unit (preflight + FLR + `modprobe` + mdev-type wait), and the
+module is never auto-loaded by alias because it has no PCI alias table.
+
 ## 1. Summary
 
 This branch is a GA106 (RTX 3060 12GB LHR) port that works end to end: guests are
@@ -15,9 +22,11 @@ guests (`pci-4g` slice). Getting there required fixing several GA10x-class bugs
 that only manifest when the IOMMU is in a translated (non-passthrough) DMA mode
 (the missing sysmem flush buffer, non-stall interrupt loss, and the CE guard
 reject path), plus a split-RPC denial path that never matched the guest's
-`_issueRpcLarge` receive framing, and a status-ring reply path that could drop
-replies. Separate from the port is a feature PR (operator-defined mdev slice
-sizes, `profiles=`), a ctl `preflight`, and a pre-takeover identity gate.
+`_issueRpcLarge` receive framing, a status-ring reply path that could drop
+replies, and a status-reply batch whose seqNum plan double-incremented the
+sequence (record `i` got `S+2i`), leaving an unrecoverable gap. Separate from the
+port is a feature PR (operator-defined mdev slice sizes, `profiles=`), a ctl
+`preflight`, and a pre-takeover identity gate.
 
 ## 2. Bug reports
 
@@ -157,6 +166,44 @@ either.
 times out on three pre-existing `fbheap` proofs. Raising the limit to
 `--rlimit 20` passes: 538 verified, 0 errors.
 
+### h. seqNum double-increment in batched split replies (commit 2dcf474)
+
+- Symptom: A denied >64K `GSP_RM_CONTROL` reply split into a lead record plus an
+  `FN_CONTINUATION_RECORD` (function 71) continuation was sequenced wrongly.
+  `guest_post_status_records` stamped record `i` with `seq + i` while also
+  incrementing `seq` every iteration, so record `i` got `S+2i`: the lead was
+  stamped S and the continuation S+2. The guest consumed the lead (seqNum S),
+  then reported `Expected S+1 got S+2` on the continuation.
+  `GspMsgQueueReceiveStatus` (message_queue_cpu.c) only skips seqNums older than
+  the current one, so this gap is unrecoverable: a permanent GSP channel desync
+  after which the command never completes.
+- Root cause (`2dcf474`): The per-record seqNum was the base plus a per-record
+  offset (`seq + i`) AND `seq` was incremented in the loop, doubling the
+  increment for every record. The write cursor was also advanced by the record
+  count rather than by the sum of the encoded element counts, and nothing
+  validated the plan against what was actually encoded.
+- Fix (`2dcf474`): A pure `split_reply_seq_plan()` plans the whole batch before
+  touching the ring: contiguous stamps `S..S+n-1` (one rxSeqNum per record), the
+  write cursor advanced by the SUM of the per-record element counts (ring-
+  wrapped), and commit `q_stat_seq = S+n` only after a successful writePtr
+  publish. The encode/write loop reproduces the plan and verifies each encoded
+  element count against the plan (mismatch -> -EMSGSIZE), and the ring-space
+  check uses the planned total so a full queue never truncates a batch.
+- Denial framing cleanup: The reply chunking is now derived from the byte
+  remainder - continuations supply exactly `total - lead` bytes chunked at the
+  record payload cap, with no empty padding frames the guest would not read -
+  and the Rust `ContinuationSplitter` lead `length` carries only its own bytes
+  plus the VRPC header, never the whole message (a full-message lead makes the
+  guest's `entryLength = min(bufSize, length)` equal the entire reply, so it
+  leaves the continuations undrained). A new test ports the guest's
+  `_issueRpcLarge` send and receive loops (rpc.c) and sweeps split totals
+  65457..262144 for zero leftover records and zero missing bytes, plus a
+  regression test for the exact 96048 byte denied CONTROL split.
+- Hit in production: During a user-space application's startup (PERF control
+  0x2080a637, 96 KiB payload) on the deployed GA106 host, before this fix.
+- Verification: On hardware the same denial now returns cleanly with no desync,
+  and `nvidia-smi` dynamic fields read OK.
+
 ## 3. Feature PR summary
 
 - GA106 profile: `SupportedProfile::Ga106Rtx3060` (id 3) shares the GA102 policy
@@ -247,8 +294,11 @@ Soak (translated, non-passthrough DMA):
 
 ## 6. Commits on `ga106-v2` beyond `upstream/main` (342bc71)
 
+- 2dcf474 mdev_rpc: fix seqNum double-increment in batched split replies
+- 10bb6b6 docs: GA106 port report (bugs found, fixes, test results)
+- 29917f4 packaging: fix dkms MAKE quoting and install-dkms capture/trap
 - 982dadb ce guard: exact block-linear physical footprint; fail fast on reject
-- 3ed2a49 mdev_rpc: never drop guest replies; frame split denials per bidirectional
+- 3ed2a49 mdev_rpc: never drop guest replies; frame split denials per bBidirectional
 - 989ab37 guest_boot: latch non-stall interrupts regardless of LEAF_EN; catch-up MSI
 - 02e0f0a packaging: DKMS bundle with shipped Rust object, systemd start unit
 - e7a5e10 mdev: operator-defined slice sizes via profiles= module param
