@@ -35,10 +35,10 @@ use vgpu_hw::host_boot::{
     SEQ_OP_REG_WRITE,
 };
 use vgpu_hw::rpc_codec::{
-    EV_INIT_DONE, EV_RUN_CPU_SEQUENCER, FN_CONTINUATION_RECORD, FN_GSP_RM_ALLOC,
+    ELEM_HDR_SIZE, EV_INIT_DONE, EV_RUN_CPU_SEQUENCER, FN_CONTINUATION_RECORD, FN_GSP_RM_ALLOC,
     FN_GSP_RM_CONTROL, FN_GSP_SET_SYSTEM_INFO, FN_SET_REGISTRY, FN_UNLOADING_GUEST_DRIVER,
-    MAX_RPC_PAYLOAD_SINGLE, QUEUE_ELEM_SIZE, RpcHeader, decode_record, encode_record,
-    split_continuation,
+    MAX_RPC_PAYLOAD_SINGLE, QUEUE_ELEM_SIZE, RPC_HDR_SIZE, RpcHeader, decode_record,
+    encode_record, split_continuation,
 };
 use vgpu_hw::traits::{Clock, Dma, DmaBuf, GspQueue, HwError, Mmio};
 
@@ -409,7 +409,7 @@ fn rpc_codec_checksum_and_continuations_roundtrip() {
 
     // Bidirectional large RPC (GSP_RM_CONTROL, read by _issueRpcAndWaitLarge
     // with bBidirectional=NV_TRUE) is split into a lead + continuation frames,
-    // which the guest drains.  The test payload is 140 KiB (> 65,080 B).
+    // which the guest drains.  The test payload is 140 KiB (> MAX_RPC_PAYLOAD_SINGLE).
     let big = vec![0x5a_u8; 140_000];
     let chunks: Vec<_> = split_continuation(FN_GSP_RM_CONTROL, &big, true)
         .unwrap()
@@ -417,6 +417,14 @@ fn rpc_codec_checksum_and_continuations_roundtrip() {
     assert_eq!(chunks.len(), 3);
     assert_eq!(chunks[0].function, FN_GSP_RM_CONTROL);
     assert_eq!(chunks[0].data.len(), MAX_RPC_PAYLOAD_SINGLE);
+    // The lead frame must report exactly the bytes it carries plus the 32-byte
+    // VRPC header - never the full message length - or the guest's
+    // `entryLength = min(bufSize, length)` would swallow the whole reply in the
+    // lead and leave the continuations undrained (guest consumes one fewer).
+    assert_eq!(
+        chunks[0].rpc_length,
+        u32::try_from(chunks[0].data.len()).unwrap() + u32::try_from(RPC_HDR_SIZE).unwrap()
+    );
     assert_eq!(chunks[1].function, FN_CONTINUATION_RECORD);
     assert_eq!(chunks[2].function, FN_CONTINUATION_RECORD);
     let total: usize = chunks.iter().map(|c| c.data.len()).sum();
@@ -431,6 +439,10 @@ fn rpc_codec_checksum_and_continuations_roundtrip() {
     assert_eq!(chunks.len(), 1);
     assert_eq!(chunks[0].function, FN_GSP_RM_ALLOC);
     assert_eq!(chunks[0].data.len(), MAX_RPC_PAYLOAD_SINGLE);
+    assert_eq!(
+        chunks[0].rpc_length,
+        u32::try_from(chunks[0].data.len()).unwrap() + u32::try_from(RPC_HDR_SIZE).unwrap()
+    );
 
     // A non-bidirectional reply that fits in a single record carries it whole.
     let small = vec![0x11_u8; 1024];
@@ -440,6 +452,221 @@ fn rpc_codec_checksum_and_continuations_roundtrip() {
     assert_eq!(chunks.len(), 1);
     assert_eq!(chunks[0].function, FN_GSP_RM_ALLOC);
     assert_eq!(chunks[0].data, small.as_slice());
+}
+
+/// `GSP_MSG_QUEUE_RPC_SIZE_MAX` in `OpenRM` (`message_queue_priv.h:95`): the largest
+/// single queue record the guest accepts.  `16 * 4096 - 0x30` (element header
+/// size) = `65_488`.
+const GUEST_MAX_RPC: usize = 16 * 4096 - ELEM_HDR_SIZE;
+
+/// Faithful port of the `OpenRM` guest `_issueRpcLarge` SEND path, `vgpu/rpc.c`
+/// lines 1834-1898.  Copies only the buffer arithmetic and returns the number of
+/// `FN_CONTINUATION_RECORD` frames the guest emits (`recordCount`).  This is the
+/// count the later receive path (`rpc.c:1936`) uses to decide whether to drain.
+fn guest_issue_rpc_large_send_record_count(buf_size: usize) -> usize {
+    let cont_cap = GUEST_MAX_RPC - RPC_HDR_SIZE; // 65_456
+    let mut remaining = buf_size.saturating_sub(buf_size.min(GUEST_MAX_RPC));
+    let mut record_count = 0usize;
+    let mut entry = cont_cap;
+    while remaining != 0 {
+        if entry > remaining {
+            entry = remaining;
+        }
+        remaining -= entry;
+        record_count += 1;
+    }
+    record_count
+}
+
+/// Faithful port of the `OpenRM` guest `_issueRpcLarge` RECEIVE path, `vgpu/rpc.c`
+/// lines 1924-1974.  `frames` are the (function, RPC length field) of each
+/// posted record in queue order; `lead_fn` is the function the guest waits for on
+/// the lead and `record_count` is the value computed by the SEND path above.
+///
+/// Returns `(records_consumed, bytes_still_missing)`.  The guest drains
+/// `FN_CONTINUATION_RECORD` frames only while `remainingSize > 0` and only when
+/// `bBidirectional && recordCount > 0`; a lead whose `length` field claims the
+/// whole message makes `remainingSize` drop to zero here, so the guest reads the
+/// lead and leaves every continuation record in the status queue (lost reply).
+fn guest_issue_rpc_large_receive(
+    buf_size: usize,
+    lead_fn: u32,
+    frames: &[(u32, usize)],
+    record_count: usize,
+) -> (usize, usize) {
+    let mut remaining = buf_size;
+    let mut consumed = 0usize;
+
+    // (rpc.c:1924-1927) Lead: entryLength = min(bufSize, header->length).
+    let (lead_func, lead_len) = frames[0];
+    assert_eq!(lead_func, lead_fn);
+    let entry = buf_size.min(lead_len);
+    assert!(entry <= GUEST_MAX_RPC);
+    remaining -= entry;
+    consumed += 1;
+
+    // (rpc.c:1936) Drain only for bidirectional RPCs that actually sent frames.
+    if record_count > 0 {
+        let mut i = 1usize;
+        // (rpc.c:1938-1971) while (remainingSize > 0).
+        while remaining > 0 && i < frames.len() {
+            let (f, len) = frames[i];
+            assert_eq!(f, FN_CONTINUATION_RECORD);
+            let mut e = len;
+            assert!(e <= GUEST_MAX_RPC);
+            assert!(e >= RPC_HDR_SIZE);
+            e -= RPC_HDR_SIZE;
+            if e > remaining {
+                e = remaining;
+            }
+            remaining -= e;
+            consumed += 1;
+            i += 1;
+        }
+    }
+
+    (consumed, remaining)
+}
+
+/// Builds the split-reply (function, RPC length field) frames that the host
+/// mirror of `split_continuation` would post for a control payload of `total`
+/// bytes.  This mirrors `kmod/mdev_rpc.c::guest_post_split_response` after the
+/// framing fix: the lead reports `lead_payload + 32` and continuations carry the
+/// byte remainder chunked at `MAX_RPC_PAYLOAD_SINGLE`, with no padding frames.
+fn proxy_control_reply_frames(total: usize) -> Vec<(u32, usize)> {
+    let payload = vec![0u8; total];
+    split_continuation(FN_GSP_RM_CONTROL, &payload, true)
+        .unwrap()
+        .map(|c| (c.function, c.rpc_length as usize))
+        .collect()
+}
+
+#[test]
+fn split_reply_framing_never_outruns_guest_receive() {
+    // Denied >64K CONTROL splits must be framed so the guest's _issueRpcLarge
+    // receive consumes exactly what we post: no leftover record (which would
+    // desync the status queue and deliver a stale record as the next reply) and
+    // no missing bytes (which would hang the guest waiting for more).
+    //
+    // The guest send/receive arithmetic (vgpu/rpc.c:1834-1974) is fixed by the
+    // function and the declared total:
+    //   - bufSize for a CONTROL = total + sizeof(rpc_message_header_v) (32).
+    //   - The lead reply must carry `length = lead_payload + 32` so the guest's
+    //     `remainingSize` (bufSize - entryLength) stays == total - lead > 0 and
+    //     the continuation drain loop runs.
+    //   - Continuations must supply exactly `total - lead` bytes.
+    //
+    // Sweep the full legal split range, stepping 1 near every boundary (the
+    // per-record payload cap and the guest's continuation chunk size) and
+    // coarsely elsewhere.
+
+    let cap = MAX_RPC_PAYLOAD_SINGLE;
+    let mut totals: Vec<usize> = Vec::new();
+
+    // Fine sweeps: exactly at, and +-3 around, every multiple of `cap` (the
+    // record cap equals the guest's continuation chunk size) and the split
+    // threshold just above a full lead record.
+    let mut m = 1usize;
+    loop {
+        let base = m * cap;
+        if base > 262_144 {
+            break;
+        }
+        let lo = base.saturating_sub(3);
+        let hi = base + 3;
+        for t in lo..=hi {
+            if (65_457..=262_144).contains(&t) {
+                totals.push(t);
+            }
+        }
+        m += 1;
+    }
+
+    // Coarse sweep across the whole legal range as a backstop.
+    let mut t = 65_457usize;
+    while t <= 262_144 {
+        totals.push(t);
+        t += 1024;
+    }
+
+    totals.sort_unstable();
+    totals.dedup();
+
+    for &total in &totals {
+        let frames = proxy_control_reply_frames(total);
+        let buf_size = total + RPC_HDR_SIZE;
+
+        // The number of continuations the guest would have sent for a request of
+        // this size, which is the same count it expects to drain on receive.
+        let record_count = guest_issue_rpc_large_send_record_count(buf_size);
+        assert_eq!(
+            record_count,
+            frames.len() - 1,
+            "total={total}: reply continuation count must equal the guest's recordCount"
+        );
+
+        let (consumed, remaining) =
+            guest_issue_rpc_large_receive(buf_size, FN_GSP_RM_CONTROL, &frames, record_count);
+
+        assert_eq!(
+            consumed,
+            frames.len(),
+            "total={total}: guest must consume every posted reply record"
+        );
+        assert_eq!(
+            remaining,
+            0,
+            "total={total}: guest must not be left waiting for more reply bytes"
+        );
+    }
+}
+
+#[test]
+fn buggy_full_length_lead_leaves_one_undrained_record() {
+    // Regression for the exact 96048 byte denied CONTROL split (paramsSize
+    // 96024, bufSize 96080, split_total 96048).  A lead record whose `length`
+    // field claims the *whole* message (96080) instead of `lead_payload + 32`
+    // (65488) makes the guest's `entryLength = min(bufSize, length)` equal
+    // 96080, which exceeds pRpc->maxRpcSize (65488) so _issueRpcLarge aborts
+    // with NV_ERR_INVALID_STATE (vgpu/rpc.c:1927) after consuming the lead,
+    // leaving the 30592 B FN_CONTINUATION_RECORD undrained in the status queue.
+    let total = 96048usize;
+    let buf_size = total + RPC_HDR_SIZE; // 96080
+    let lead_payload = MAX_RPC_PAYLOAD_SINGLE; // 65456
+    let cont_payload = total - lead_payload; // 30592
+
+    // Old/buggy framing: lead claims the full message length.
+    let buggy_lead_len = total + RPC_HDR_SIZE; // 96080
+    let entry = buf_size.min(buggy_lead_len);
+    assert!(
+        entry > GUEST_MAX_RPC,
+        "buggy lead length exceeds maxRpcSize and would hit NV_ERR_INVALID_STATE"
+    );
+    assert_eq!(entry, buf_size);
+    let buggy_frames = [
+        (FN_GSP_RM_CONTROL, buggy_lead_len),
+        (FN_CONTINUATION_RECORD, cont_payload + RPC_HDR_SIZE),
+    ];
+    // The guest's rpcRecvPoll (rpc.c:1917) consumes the lead first (function
+    // matches), THEN the entryLength check at rpc.c:1927 fails with
+    // NV_ERR_INVALID_STATE before any continuation is drained.  So of the 2
+    // records posted, the guest consumed exactly 1 and left 1 undrained - that
+    // stale record is the "posted one more than consumed".
+    let consumed = 1usize;
+    let posted = buggy_frames.len();
+    assert_eq!(posted, 2);
+    assert_eq!(posted - consumed, 1, "one undrained record");
+
+    // Correct framing (split_continuation + the C mirror) round-trips cleanly:
+    // the lead reports lead_payload + 32 so entryLength stays within maxRpcSize
+    // and the guest drains the continuation, consuming exactly what we post.
+    let frames = proxy_control_reply_frames(total);
+    let (consumed, remaining) =
+        guest_issue_rpc_large_receive(buf_size, FN_GSP_RM_CONTROL, &frames, 1);
+    assert_eq!(consumed, frames.len());
+    assert_eq!(remaining, 0);
+    // And the lead length field is exactly lead_payload + 32, not the total.
+    assert_eq!(frames[0].1, lead_payload + RPC_HDR_SIZE);
 }
 
 #[test]

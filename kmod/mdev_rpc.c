@@ -407,6 +407,43 @@ struct split_reply_rec {
 	size_t payload_len;
 };
 
+/* Pure plan for a multi-record status reply: given the batch records, the base
+ * sequence and write cursor, and the ring size, compute the per-record seqNum
+ * stamps, the total element count, and the final write cursor + sequence, so the
+ * encode/write loop in guest_post_status_records() only reproduces a
+ * precomputed, invariant-true plan.
+ *
+ * INVARIANT (why this exists): the guest consumes exactly ONE rxSeqNum per
+ * status record (message_queue_cpu.c GspMsgQueueReceiveStatus) and orders
+ * replies by that seqNum, so record i MUST be stamped seq_base + i - never a
+ * gap like S, S+2 - and the producer MUST commit q_stat_seq = seq_base + n.
+ * There is no `seq + i` offset here: the base sequence is advanced by exactly 1
+ * per record, giving S, S+1, ..., S+n-1.  The write cursor MUST advance by the
+ * SUM of the per-record element counts (ring-wrapped) - i.e. by the number of
+ * elements actually written, never by the record count - otherwise the reply
+ * overwrites unconsumed slots or leaves a hole. */
+static void split_reply_seq_plan(u32 seq_base, u32 wp_base, u32 ring,
+				 const struct split_reply_rec *recs, int n,
+				 u32 *seq_stamps, size_t *total_elems,
+				 u32 *wp_out, u32 *seq_out)
+{
+	u32 wp = wp_base;
+	u32 seq = seq_base;
+	size_t total = 0;
+	int i;
+
+	for (i = 0; i < n; i++) {
+		u32 ec = split_record_elems(recs[i].payload_len);
+		seq_stamps[i] = seq;		/* S, S+1, ..., S+n-1 */
+		seq = seq + 1u;
+		wp = (wp + ec) % ring;		/* advance by actual elements */
+		total += ec;
+	}
+	*total_elems = total;
+	*wp_out = wp;
+	*seq_out = seq;
+}
+
 /* Post `n` status records in order, atomically with respect to ring space: the
  * total element count is checked against the guest's read pointer before any
  * record is written, so a full queue never produces a partial multi-record
@@ -421,15 +458,21 @@ static int guest_post_status_records(struct vgpu_rs_mdev *m,
 	size_t total_elems = 0;
 	bool wrote_any = false;
 	u32 wp = m->q_stat_wp;
-	u32 seq = m->q_stat_seq;
+	u32 seq_stamps[VGPU_SPLIT_MAX_RECS];
+	u32 plan_wp, plan_seq;
 	int i;
 	int rc = 0;
 
 	if (!READ_ONCE(m->queue_linked) || !m->rpc_frame_buf)
 		return -ENODEV;
 
-	for (i = 0; i < n; i++)
-		total_elems += split_record_elems(recs[i].payload_len);
+	/* Plan the whole batch pure (one rxSeqNum per record; write cursor by the
+	 * SUM of element counts) before touching the ring, so a multi-record reply
+	 * can never be stamped with a gap (S, S+2) or advance the cursor by the
+	 * record count instead of the element count. */
+	split_reply_seq_plan(m->q_stat_seq, wp, (u32)m->q_stat_mc,
+			     recs, n, seq_stamps, &total_elems,
+			     &plan_wp, &plan_seq);
 	if (!total_elems || total_elems >= (size_t)m->q_stat_mc)
 		return -EMSGSIZE;
 
@@ -440,12 +483,14 @@ static int guest_post_status_records(struct vgpu_rs_mdev *m,
 	if (rc)
 		return rc;
 
-	/* Encode + write each record in order, then publish the writePtr once. */
+	/* Encode + write each record in order, then publish the writePtr once.
+	 * The write cursor is advanced by the ACTUAL encoded element count, which
+	 * must equal the planned per-record count or the reply fragments. */
 	for (i = 0; i < n; i++) {
 		size_t total_len = 0;
 		u32 elem_count, j;
 
-		rc = vgpu_rpc_encode_reply(seq + (u32)i,
+		rc = vgpu_rpc_encode_reply(seq_stamps[i],
 					   recs[i].function, recs[i].rpc_result,
 					   recs[i].rpc_seq, recs[i].payload,
 					   recs[i].payload_len, m->rpc_frame_buf,
@@ -457,6 +502,13 @@ static int guest_post_status_records(struct vgpu_rs_mdev *m,
 		}
 		elem_count = (u32)(total_len / GSPRM_ELEM_SIZE);
 		if (!elem_count || elem_count >= m->q_stat_mc) {
+			rc = -EMSGSIZE;
+			break;
+		}
+		if (elem_count != split_record_elems(recs[i].payload_len)) {
+			pr_err("vgpu_rs[vm%u]: split reply #%d element-count mismatch (encoded=%u planned=%u)\n",
+			       m->vm_id, i, elem_count,
+			       split_record_elems(recs[i].payload_len));
 			rc = -EMSGSIZE;
 			break;
 		}
@@ -474,7 +526,6 @@ static int guest_post_status_records(struct vgpu_rs_mdev *m,
 		if (rc)
 			break;
 		wp = (wp + elem_count) % m->q_stat_mc;
-		seq++;
 	}
 	if (rc) {
 		/* A partially written batch with an unpublished writePtr makes the
@@ -489,7 +540,7 @@ static int guest_post_status_records(struct vgpu_rs_mdev *m,
 	}
 
 	{
-		__le32 wp_le = cpu_to_le32(wp);
+		__le32 wp_le = cpu_to_le32(plan_wp);
 		rc = guest_q_rw(m, m->q_stat_off + 0x10u, &wp_le, 4, true);
 		if (rc) {
 			pr_err("vgpu_rs[vm%u]: split reply writePtr publish failed rc=%d (marking queue broken)\n",
@@ -499,9 +550,12 @@ static int guest_post_status_records(struct vgpu_rs_mdev *m,
 		}
 	}
 
-	/* Commit staged write cursor + sequence counter only after publication. */
-	m->q_stat_wp = wp;
-	m->q_stat_seq = seq;
+	/* Commit staged write cursor + sequence counter only after publication.
+	 * plan_seq == m->q_stat_seq + n, so the guest sees a contiguous S..S+n-1
+	 * series and the next reply continues at S+n; plan_wp equals the loop's
+	 * staged cursor because both advance by the sum of the element counts. */
+	m->q_stat_wp = plan_wp;
+	m->q_stat_seq = plan_seq;
 
 	{
 		unsigned long flags;
@@ -527,7 +581,6 @@ static int guest_post_split_response(struct vgpu_rs_mdev *m,
 	struct split_reply_rec recs[VGPU_SPLIT_MAX_RECS];
 	size_t total = m->split_filled;
 	size_t lead, remain, off, total_elems = 0;
-	u32 cont;
 	bool bidirectional = vgpu_split_is_bidirectional(function);
 	int n = 0;
 
@@ -556,10 +609,20 @@ static int guest_post_split_response(struct vgpu_rs_mdev *m,
 	total_elems += split_record_elems(lead);
 
 	if (bidirectional) {
+		/* The guest's _issueRpcLarge receive path (rpc.c:1924-1974) reads the
+		 * lead with `entryLength = min(bufSize, length)` (the lead's `length`
+		 * is `lead_payload + sizeof(header)`, never the whole message), then
+		 * drains FN_CONTINUATION_RECORD frames in `while (remainingSize > 0)`,
+		 * each contributing `length - sizeof(header)` bytes.  `bufSize` for a
+		 * CONTROL is `total + sizeof(header)`, so `remainingSize` after the
+		 * lead is exactly `total - lead`.  We must therefore emit precisely
+		 * `total - lead` bytes of continuation payload, chunked at
+		 * VGPU_RECORD_MAX_PAYLOAD, and NEVER an empty frame the guest would not
+		 * read: the drain count is a pure function of the byte remainder, not of
+		 * how many continuation records the request carried (split_cont). */
 		remain = total - lead;
 		off = lead;
-		for (cont = 0; cont < m->split_cont && remain > 0 &&
-		     n < VGPU_SPLIT_MAX_RECS; cont++) {
+		while (remain > 0 && n < VGPU_SPLIT_MAX_RECS) {
 			size_t chunk = (remain < VGPU_RECORD_MAX_PAYLOAD) ?
 				       remain : VGPU_RECORD_MAX_PAYLOAD;
 			recs[n].function = RPC_FN_CONTINUATION;
@@ -571,17 +634,6 @@ static int guest_post_split_response(struct vgpu_rs_mdev *m,
 			total_elems += split_record_elems(chunk);
 			off += chunk;
 			remain -= chunk;
-		}
-		/* If more continuation records were observed than data bytes, emit
-		 * empty continuation frames so the guest's recordCount reaches zero. */
-		while ((u32)n < 1u + m->split_cont && n < VGPU_SPLIT_MAX_RECS) {
-			recs[n].function = RPC_FN_CONTINUATION;
-			recs[n].rpc_result = 0x56u;
-			recs[n].rpc_seq = 0;
-			recs[n].payload = m->split_buf;
-			recs[n].payload_len = 0;
-			n++;
-			total_elems += split_record_elems(0);
 		}
 	}
 
