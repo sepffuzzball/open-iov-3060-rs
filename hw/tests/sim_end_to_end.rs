@@ -36,8 +36,9 @@ use vgpu_hw::host_boot::{
 };
 use vgpu_hw::rpc_codec::{
     EV_INIT_DONE, EV_RUN_CPU_SEQUENCER, FN_CONTINUATION_RECORD, FN_GSP_RM_ALLOC,
-    FN_GSP_SET_SYSTEM_INFO, FN_SET_REGISTRY, FN_UNLOADING_GUEST_DRIVER, MAX_RPC_PAYLOAD_SINGLE,
-    QUEUE_ELEM_SIZE, RpcHeader, decode_record, encode_record, split_continuation,
+    FN_GSP_RM_CONTROL, FN_GSP_SET_SYSTEM_INFO, FN_SET_REGISTRY, FN_UNLOADING_GUEST_DRIVER,
+    MAX_RPC_PAYLOAD_SINGLE, QUEUE_ELEM_SIZE, RpcHeader, decode_record, encode_record,
+    split_continuation,
 };
 use vgpu_hw::traits::{Clock, Dma, DmaBuf, GspQueue, HwError, Mmio};
 
@@ -406,16 +407,39 @@ fn rpc_codec_checksum_and_continuations_roundtrip() {
     raw[0x55] ^= 0x01;
     assert_eq!(decode_record(&raw[..n]), Err(HwError::BadProtocol));
 
-    // Continuation split for 140 KiB payload (> 65,080 B).
+    // Bidirectional large RPC (GSP_RM_CONTROL, read by _issueRpcAndWaitLarge
+    // with bBidirectional=NV_TRUE) is split into a lead + continuation frames,
+    // which the guest drains.  The test payload is 140 KiB (> 65,080 B).
     let big = vec![0x5a_u8; 140_000];
-    let chunks: Vec<_> = split_continuation(FN_GSP_RM_ALLOC, &big).unwrap().collect();
+    let chunks: Vec<_> = split_continuation(FN_GSP_RM_CONTROL, &big, true)
+        .unwrap()
+        .collect();
     assert_eq!(chunks.len(), 3);
-    assert_eq!(chunks[0].function, FN_GSP_RM_ALLOC);
+    assert_eq!(chunks[0].function, FN_GSP_RM_CONTROL);
     assert_eq!(chunks[0].data.len(), MAX_RPC_PAYLOAD_SINGLE);
     assert_eq!(chunks[1].function, FN_CONTINUATION_RECORD);
     assert_eq!(chunks[2].function, FN_CONTINUATION_RECORD);
     let total: usize = chunks.iter().map(|c| c.data.len()).sum();
     assert_eq!(total, big.len());
+
+    // Non-bidirectional large RPC (GSP_RM_ALLOC, sent by the single-record
+    // _issueRpcAndWait) never drains continuations, so splitting it must emit
+    // exactly one lead frame truncated to the per-record payload cap.
+    let chunks: Vec<_> = split_continuation(FN_GSP_RM_ALLOC, &big, false)
+        .unwrap()
+        .collect();
+    assert_eq!(chunks.len(), 1);
+    assert_eq!(chunks[0].function, FN_GSP_RM_ALLOC);
+    assert_eq!(chunks[0].data.len(), MAX_RPC_PAYLOAD_SINGLE);
+
+    // A non-bidirectional reply that fits in a single record carries it whole.
+    let small = vec![0x11_u8; 1024];
+    let chunks: Vec<_> = split_continuation(FN_GSP_RM_ALLOC, &small, false)
+        .unwrap()
+        .collect();
+    assert_eq!(chunks.len(), 1);
+    assert_eq!(chunks[0].function, FN_GSP_RM_ALLOC);
+    assert_eq!(chunks[0].data, small.as_slice());
 }
 
 #[test]
